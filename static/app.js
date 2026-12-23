@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 const ICONS = { indeed: 'indeed.png', linkedin: 'linkedin.png', employers: 'nearby.svg' };
-const VIEWS = { fresh: 'New', new: 'All jobs', applied: 'Applied', dismissed: 'Hidden', filtered: 'Filtered out' };
+const UNREAD = 'No job description';
+const VIEWS = { fresh: 'New', new: 'All jobs', applied: 'Applied', dismissed: 'Hidden', unread: 'LinkedIn: title only', filtered: 'Filtered out' };
 const STYLES = { on_site: 'On-site', hybrid: 'Hybrid', remote: 'Remote' };
 const KINDS = { full_time: 'Full-time', internship: 'Internship', part_time: 'Part-time', other: 'Other' };
 const PLACE = { blocked: 'Site blocks apps', unreachable: "Site didn't load", no_page: 'No careers page', link_only: 'Check their page' };
@@ -94,7 +95,7 @@ function drawSources() {
   const s = data.settings;
   $('sources').replaceChildren(...Object.entries(data.source_names).map(([k, name]) => {
     const on = s.sources.includes(k), n = data.jobs.filter(j => statusOf(j) === 'new' && feedOf(j) === k).length;
-    const tip = { linkedin: 'About 1 minute. LinkedIn may block it at times.', indeed: 'About 2 minutes. Indeed may block it at times.',
+    const tip = { linkedin: 'Up to 100 jobs. About 4 minutes, because LinkedIn blocks faster reading.', indeed: 'About 2 minutes. Indeed may block it at times.',
       employers: "Visits 30 local employers' own websites. About 6 minutes." }[k];
     return el('button', { className: 'feed', role: 'switch', ariaChecked: String(on), title: tip, onclick: () => {
       s.sources = on ? s.sources.filter(x => x !== k) : [...s.sources, k];
@@ -135,7 +136,7 @@ const feedOf = j => j.origin === 'nearby' ? 'employers' : { Indeed: 'indeed', Li
 const fedBy = j => j.status === 'applied' || data.settings.sources.includes(feedOf(j));
 const isNew = j => !!data.new_since && j.first_seen >= data.new_since;
 const inView = (j, k) => fedBy(j) && (k === 'fresh' ? statusOf(j) === 'new' && isNew(j) : statusOf(j) === k);
-const statusOf = j => j.status !== 'new' ? j.status : j.hidden_reason ? 'filtered' : 'new';
+const statusOf = j => j.status !== 'new' ? j.status : j.hidden_reason === UNREAD && j.source === 'LinkedIn' ? 'unread' : j.hidden_reason ? 'filtered' : 'new';
 function daysOld(d) {
   const [y, m, day] = d.split('-').map(Number), now = new Date();
   return Math.max(0, Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(y, m - 1, day)) / 864e5));
@@ -162,13 +163,14 @@ const BOARDS = { Indeed: 'indeed.png', LinkedIn: 'linkedin.png', 'Nearby employe
 const pairs = j => { try { return JSON.parse(j.matches) || []; } catch { return []; } };
 // Every column: how to read it, show it and filter it. Blank values stay in when a number filter is on.
 const COLS = {
-  fit: { name: 'Match', tip: 'How well it fits the resume, out of 100', ...atLeast(j => j.fit, j => j.fit == null ? null : String(j.fit), { 80: '80+', 70: '70+', 60: '60+', 50: '50+' }), down: true, sort: j => j.fit == null ? null : j.fit + (j.checks ? 1000 : 0) },
+  fit: { name: 'Match', tip: 'How well it fits the resume, out of 100', ...atLeast(j => j.fit, j => j.fit == null ? null : String(j.fit), { 80: '80+', 70: '70+', 60: '60+', 50: '50+' }), down: true, sort: j => j.fit == null ? null : j.fit },
   title: { name: 'Job', ...text(j => j.title) },
   company: { name: 'Company', ...text(j => j.company) },
   reason: { name: 'Why it matches', tip: 'What the job asks for, compared with the resume', ...text(j => checks(j).length ? checks(j).map(c => `${c.need} ${c.evidence} ${c.level}`).join(' ') : pairs(j).map(p => p.resume + ' ' + p.job).join(' ')), sort: j => checks(j).length ? 100 + checks(j).filter(c => c.level === 'strong').length : pairs(j).length, down: true },
   source: { name: 'Board', ...pick(j => j.origin === 'nearby' ? 'Nearby employer' : j.source, {}) },
   posted: { name: 'Posted', ...atMost(j => j.posted ? daysOld(j.posted) : null, j => j.posted && dateText(j.posted), { 1: '1 day', 3: '3 days', 7: '7 days', 14: '14 days', 30: '30 days' }) },
   pay: { name: 'Pay', tip: 'Hourly pay is compared as full-time yearly pay', ...atLeast(j => yearlyPay(j.salary), j => j.salary, { 40000: '$40k+', 50000: '$50k+', 60000: '$60k+', 70000: '$70k+' }), down: true },
+  tfit: { name: 'Title match', tip: 'Judged by the title alone', ...pick(j => j.reason, { Close: 'Close', Maybe: 'Maybe' }) },
   applied: { name: 'Applied on', ...atMost(j => j.applied_on ? daysOld(j.applied_on) : null, j => j.applied_on && dateText(j.applied_on), { 7: '7 days', 14: '14 days', 30: '30 days' }) },
   notes: { name: 'Notes', ...text(j => j.notes) },
   location: { name: 'Location', ...text(j => j.location || (j.remote ? 'Remote' : '')) },
@@ -186,9 +188,10 @@ const APPLIED = ['title', 'company', 'applied', 'notes', 'source', 'pay', 'locat
 let view = stored('view', 'new'), allFilters = stored('filters2', {}), sorts = stored('sorts', {}), hiddenCols = new Set(stored('hiddenCols2', ['style', 'kind', 'portfolio', 'software']));
 if (!VIEWS[view]) view = 'new';
 const filters = () => allFilters[view] ||= {};
-const sortNow = () => COLS[sorts[view]?.col] ? sorts[view] : view === 'applied' ? { col: 'applied', down: false } : { col: 'fit', down: true };
+const sortNow = () => COLS[sorts[view]?.col] ? sorts[view] : view === 'applied' ? { col: 'applied', down: false } : view === 'unread' ? { col: 'tfit', down: false } : { col: 'fit', down: true };
 function shownCols() {
-  let cols = view === 'applied' ? APPLIED.map(k => [k, COLS[k]]) : Object.entries(COLS).filter(([k]) => !hiddenCols.has(k) && !['applied', 'notes'].includes(k));
+  if (view === 'unread') return ['tfit', 'title', 'company', 'location', 'posted', 'act'].map(k => [k, COLS[k]]);
+  let cols = view === 'applied' ? APPLIED.map(k => [k, COLS[k]]) : Object.entries(COLS).filter(([k]) => !hiddenCols.has(k) && !['applied', 'notes', 'tfit'].includes(k));
   const room = $('wrap').clientWidth, need = () => cols.reduce((n, [k]) => n + WIDE[k], 0);
   if (innerWidth > 1180) for (const d of DROP) if (room && need() > room) cols = cols.filter(([k]) => k !== d);  // never squeeze: See match still shows it
   return cols;
@@ -211,7 +214,7 @@ function order(a, b) {
   return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * (sort.down ? -1 : 1);
 }
 // Share of the page each column gets; they always add up to the full width.
-const WIDE = { fit: 84, title: 210, company: 140, reason: 330, source: 74, posted: 124, pay: 140, location: 140, style: 100, kind: 112, years: 124, portfolio: 112, software: 150, act: 128, applied: 130, notes: 300 };
+const WIDE = { tfit: 130, fit: 84, title: 210, company: 140, reason: 330, source: 74, posted: 124, pay: 140, location: 140, style: 100, kind: 112, years: 124, portfolio: 112, software: 150, act: 128, applied: 130, notes: 300 };
 const DROP = ['software', 'portfolio', 'kind', 'style', 'years', 'source', 'location', 'pay', 'posted'];
 function drawFilters() {
   if ($('filters').contains(document.activeElement)) return;
@@ -234,13 +237,13 @@ function drawFilters() {
     box.value = now;
     return el('th', { className: 'c-' + k, 'data-name': c.name, title: c.type === 'max' || c.type === 'min' ? 'Jobs that don\'t say stay in the list' : '' }, box);
   }));
-  $('cols').querySelector('div').replaceChildren(...Object.entries(COLS).filter(([k]) => !['title', 'applied', 'notes', 'act'].includes(k)).map(([k, c]) => el('label', {},
+  $('cols').querySelector('div').replaceChildren(...Object.entries(COLS).filter(([k]) => !['title', 'applied', 'notes', 'act', 'tfit'].includes(k)).map(([k, c]) => el('label', {},
     el('input', { type: 'checkbox', checked: !hiddenCols.has(k), onchange: e => { e.target.checked ? hiddenCols.delete(k) : hiddenCols.add(k); if (!e.target.checked) delete filters()[k]; store('filters2', allFilters); store('hiddenCols2', [...hiddenCols]); drawFilters(); drawRows(); } }), ' ' + c.name)));
 }
 function drawRows() {
   const here = data.jobs.filter(j => inView(j, view)), shown = here.filter(keep).sort(order), cols = shownCols();
-  $('cols').hidden = view === 'applied';
-  $('views').replaceChildren(...Object.entries(VIEWS).map(([k, n]) => el('button', { role: 'tab', ariaSelected: String(k === view), onclick: () => { view = k; store('view', k); document.activeElement.blur(); drawFilters(); drawRows(); } }, n, el('b', {}, String(data.jobs.filter(j => inView(j, k)).length)))));
+  $('cols').hidden = ['applied', 'unread'].includes(view);
+  $('views').replaceChildren(...Object.entries(VIEWS).map(([k, n]) => el('button', { role: 'tab', title: k === 'unread' ? 'No description to compare. Click a job to read it on LinkedIn.' : '', ariaSelected: String(k === view), onclick: () => { view = k; store('view', k); document.activeElement.blur(); drawFilters(); drawRows(); } }, n, el('b', {}, String(data.jobs.filter(j => inView(j, k)).length)))));
   $('count').textContent = shown.length < here.length ? `Showing ${shown.length} of ${here.length}` : '';
   $('rows').replaceChildren(...shown.flatMap(j => row(j, cols)));
   $('empty').hidden = shown.length > 0;
@@ -270,7 +273,7 @@ function marked(text, list) {
   }
   return [...out, text.slice(pos)];
 }
-const matchLevel = n => n >= 75 ? ['great', 'Great match'] : n >= 60 ? ['good', 'Good match'] : n >= 45 ? ['fair', 'Okay match'] : ['low', 'Weak match'];
+const matchLevel = n => n >= 65 ? ['great', 'Great match'] : n >= 50 ? ['good', 'Good match'] : n >= 38 ? ['fair', 'Okay match'] : ['low', 'Weak match'];
 function row(j, cols) {
   const isOpen = open.has(j.id);
   const toggle = () => {
@@ -279,13 +282,15 @@ function row(j, cols) {
   };
   const cells = cols.map(([k, c]) => {
     const td = (...kids) => el('td', { className: 'c-' + k, 'data-name': c.name }, ...kids);
-    if (k === 'title') return td(isNew(j) && statusOf(j) === 'new' && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
-      el('button', { className: 'peek', ariaExpanded: String(isOpen), onclick: toggle }, isOpen ? 'Close' : 'See match'));
+    if (k === 'title') return td(isNew(j) && ['new', 'unread'].includes(statusOf(j)) && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
+      statusOf(j) !== 'unread' && el('button', { className: 'peek', ariaExpanded: String(isOpen), onclick: toggle }, isOpen ? 'Close' : 'See match'));
+    if (k === 'tfit') return td(el('span', { className: 'key ' + (j.reason === 'Close' ? 'strong' : 'partial') }, c.show(j) || 'Not sorted'));
     if (k === 'act') return td(...actions(j));
     if (k === 'notes') return td(el('div', { className: j.notes ? 'note' : 'none' }, j.notes || 'No notes'));
     const v = c.show(j);
-    if (k === 'fit' && v) { const [cls, name] = matchLevel(j.fit + (j.checks ? 15 : 0)); return td(el('div', { className: cls, title: name + (j.checks ? ', from the requirements check' : ', quick score only') }, v), !j.checks && el('small', { title: 'Not checked line by line yet' }, 'quick')); }
+    if (k === 'fit' && v) { const [cls, name] = matchLevel(j.fit); return td(el('div', { className: cls, title: name + (j.checks ? ', from the requirements check' : ', quick score only') }, v), !j.checks && el('small', { title: 'Not checked line by line yet' }, 'quick')); }
     if (k === 'source') return td(el('img', { className: 'board', src: `boards/${BOARDS[v] || 'employer.svg'}`, alt: v, title: v }));
+    if (k === 'reason' && !checks(j).length) return td(el('div', {}, j.reason || 'Not compared yet'), pairs(j).length > 0 && el('div', { className: 'keys' }, ...pairs(j).slice(0, 6).map(p => el('span', { className: 'key strong', title: 'In the posting and your resume' }, p.resume))));
     if (k === 'reason') {
       const cs = proof(j), good = cs.filter(c => c.level !== 'missing');
       return td(el('div', { className: 'says' }, ...(good.length ? good : cs).slice(0, 2).map(says)), el('div', { className: 'tally' }, tally(j)));
@@ -301,7 +306,7 @@ function actions(j) {
   const btn = (name, cls, fn, title = '') => el('button', { className: 'act ' + cls, title, ariaLabel: `${name}: ${j.title}`, onclick: fn }, name);
   const applied = btn('Applied', 'yes', () => openApply(j), 'Add to your applied list'), back = n => btn(n, 'no', () => setStatus(j, { status: 'new' }), 'Moves it back to All jobs');
   return { new: [applied, btn('Hide', 'no', () => setStatus(j, { status: 'dismissed' }), 'Find it later under Hidden')],
-    applied: [btn('Edit', 'yes', () => openApply(j)), back('Undo')], dismissed: [applied, back('Unhide')], filtered: [applied, back('Keep')] }[statusOf(j)];
+    applied: [btn('Edit', 'yes', () => openApply(j)), back('Undo')], dismissed: [applied, back('Unhide')], filtered: [applied, back('Keep')], unread: [applied, btn('Hide', 'no', () => setStatus(j, { status: 'dismissed' }), 'Find it later under Hidden')] }[statusOf(j)];
 }
 let applying = null;
 function openApply(j) {
@@ -316,17 +321,17 @@ $('apply').addEventListener('submit', e => {
 });
 function details(j) {
   const cs = proof(j), words = [...new Set(cs.filter(c => c.evidence).map(c => c.evidence))];
-  const extra = Object.entries(COLS).filter(([k, c]) => !shownCols().some(([s]) => s === k) && !['reason', 'notes', 'applied', 'act'].includes(k) && c.show(j)).map(([, c]) => `${c.name}: ${c.show(j)}`);
+  const extra = Object.entries(COLS).filter(([k, c]) => !shownCols().some(([s]) => s === k) && !['reason', 'notes', 'applied', 'act', 'tfit'].includes(k) && c.show(j)).map(([, c]) => `${c.name}: ${c.show(j)}`);
   return el('div', { className: 'detail' },
     j.notes && el('section', {}, el('h3', {}, 'Notes'), el('div', { className: 'note' }, j.notes)),
     j.hidden_reason && el('div', { className: 'flag' }, 'Filtered out: ' + j.hidden_reason),
     j.concern && el('div', { className: 'flag' }, 'Watch for: ' + j.concern),
     words.length > 0 && el('section', {}, el('h3', {}, 'Resume keywords that match'), el('div', { className: 'keys' }, ...words.map(w => el('span', { className: 'key ' + cs.find(c => c.evidence === w).level }, w)))),
     el('div', { className: 'sides' },
-      el('section', {}, el('h3', {}, 'Side by side'), cs.length ? el('table', { className: 'checks' }, el('tbody', {},
+      el('section', {}, el('h3', {}, 'Side by side'), checks(j).length ? el('table', { className: 'checks' }, el('tbody', {},
         el('tr', {}, el('th', {}, 'Posting says'), el('th', {}, 'Resume says'), el('th', {}, 'Result')),
         ...cs.map(c => el('tr', {}, el('td', {}, c.need && el('b', {}, c.need + (c.must ? ' (required)' : '')), el('div', {}, `“${c.quote}”`)), el('td', {}, c.evidence ? `“${c.evidence}”` : 'Nothing found'),
-          el('td', {}, el('span', { className: 'key ' + c.level }, LEVEL[c.level])))))) : el('p', {}, j.reason || 'Not compared yet'), extra.length > 0 && el('p', { className: 'none' }, extra.join(' · '))),
+          el('td', {}, el('span', { className: 'key ' + c.level }, LEVEL[c.level])))))) : el('div', {}, el('p', {}, j.reason || 'Not compared yet'), j.has_text && el('button', { className: 'peek', title: 'Checks each requirement against your resume. Uses a little Claude.', onclick: e => { e.target.disabled = true; e.target.textContent = 'Comparing…'; quiet(call('POST', `/api/jobs/${j.id}/check`).finally(() => { load(); drawUsage(true); })); } }, 'Compare line by line')), extra.length > 0 && el('p', { className: 'none' }, extra.join(' · '))),
       el('section', {}, el('h3', {}, 'Posting'), el('pre', {}, ...(texts[j.id] ? marked(texts[j.id].replace(/\*\*|\\(?=[^a-z0-9\s])/gi, ''), cs) : ['Loading…'])))));
 }
 let sized;

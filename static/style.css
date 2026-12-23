@@ -150,3 +150,4 @@ table{font-size:.95rem}td{padding:14px 10px}#heads button{padding:13px 10px 5px;
 #stages .waiting{opacity:.6}#stages .failed .line i{background:#f0a3bb}
 @keyframes bob{50%{transform:translateY(-4px)}}
 .new{display:table;background:#e8729f;color:#fff;border-radius:99px;padding:1px 11px;font-size:.8rem;font-weight:800;margin-bottom:5px}
+.c-reason .keys{margin-top:7px}

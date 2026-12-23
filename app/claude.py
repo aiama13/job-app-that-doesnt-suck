@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 MODEL = os.environ.get("JOBFINDER_MODEL", "sonnet")
+LIGHT = os.environ.get("JOBFINDER_LIGHT_MODEL", "haiku")  # simple sorting and reading: far cheaper
+spent = {"cost": 0.0, "calls": 0}
 
 
 class ClaudeError(Exception):
@@ -68,8 +70,8 @@ def _env():
     return env
 
 
-def _run(prompt, system, schema, tools="", timeout=240, effort="low"):
-    cmd = [find_exe(), "-p", "--model", MODEL, "--effort", effort, "--output-format", "stream-json",
+def _run(prompt, system, schema, tools="", timeout=240, effort="low", model=None):
+    cmd = [find_exe(), "-p", "--model", model or MODEL, *([] if model == LIGHT else ["--effort", effort]), "--output-format", "stream-json",
            "--verbose", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
            "--permission-mode", "dontAsk", "--tools", tools, "--system-prompt", system,
            "--json-schema", json.dumps(schema)]
@@ -91,6 +93,8 @@ def _run(prompt, system, schema, tools="", timeout=240, effort="low"):
             continue
         if isinstance(event, dict) and event.get("type") == "result":
             result = event
+            spent["cost"] += event.get("total_cost_usd") or 0
+            spent["calls"] += 1
     if not result or result.get("is_error") or result.get("structured_output") is None:
         text = str((result or {}).get("result") or p.stderr or "no answer").strip()
         low = text.lower()
@@ -102,9 +106,9 @@ def _run(prompt, system, schema, tools="", timeout=240, effort="low"):
     return result["structured_output"], p.stdout
 
 
-def ask(prompt, system, schema, timeout=240, effort="low"):
+def ask(prompt, system, schema, timeout=240, effort="low", model=None):
     """One answer, no tools: job text from the web can't make Claude do anything."""
-    return _run(prompt, system, schema, "", timeout, effort)[0]
+    return _run(prompt, system, schema, "", timeout, effort, model)[0]
 
 
 def ask_web(prompt, system, schema, timeout=300):

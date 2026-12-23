@@ -5,6 +5,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
+from itertools import zip_longest
 
 from . import ats, browser, claude, db, geo, match, nearby, sources
 
@@ -36,6 +37,8 @@ def start(kind, fn, *args):
                 if s["status"] in ("now", "waiting"):
                     s.update(status="stopped", text="Stopped" if s["status"] == "now" else "Skipped")
             browser.close()
+            print(f"claude: {claude.spent['calls']} calls, ${claude.spent['cost']:.2f}")
+            claude.spent.update(cost=0.0, calls=0)
             state["running"] = False
     threading.Thread(target=work, daemon=True).start()
     return True
@@ -66,6 +69,11 @@ def post_date(text, today=None):
     return None if days is None else (today - timedelta(days=days)).isoformat()
 
 
+def too_old(job):
+    day = post_date(job.get("posted"))
+    return bool(day) and day < (date.today() - timedelta(days=sources.MAX_AGE)).isoformat()
+
+
 def prepare(found, origin):
     """Drop repeats and bad links, set aside junk, return what needs scoring."""
     fresh, seen = [], {}
@@ -83,7 +91,8 @@ def prepare(found, origin):
     aside = 0
     for j in seen.values():
         old = db.known(j)
-        if old and old["hidden_reason"] == match.NO_TEXT and old["status"] == "new":
+        if old and old["hidden_reason"] == match.NO_TEXT and old["status"] == "new" and (
+                j.get("description") or old["source"] != "LinkedIn"):
             db.delete_job(old["id"])  # couldn't read it last time: try again
             old = None
         if old:
@@ -100,17 +109,34 @@ def prepare(found, origin):
     return fresh
 
 
+def take_turns(jobs):
+    """Best of each feed in turn, so a feed with thousands of listings can't crowd out the others."""
+    lines = {}
+    for j in jobs:
+        lines.setdefault("local" if j["origin"] == "nearby" or j["source"] not in ("Indeed", "LinkedIn") else j["source"], []).append(j)
+    return [j for turn in zip_longest(*lines.values()) for j in turn if j]
+
+
 def finish(found, origin, profile, areas, remote, since=0):
     found = [j for j in found if match.related(j, profile)]
     fresh = match.shortlist(prepare(found, origin), profile)
-    fresh.sort(key=lambda j: j["origin"] != "nearby")  # local employers are few: never crowd them out
+    bare = [j for j in fresh if j["source"] == "LinkedIn" and not j.get("description")]
+    if bare and not _stop.is_set():
+        stage("sort", text="Sorting LinkedIn titles")
+        error = match.sort_titles(bare, profile)
+        if error:
+            state["notes"].append("LinkedIn titles not sorted: " + error)
+        for j in bare:  # kept with a link in their own tab, never scored
+            db.save_job({**j, "hidden_reason": "Title doesn't fit" if j.get("reason") == "No" else match.NO_TEXT})
+    left = {id(j) for j in bare}
+    fresh = take_turns([j for j in fresh if id(j) not in left])
     if len(fresh) > match.CAP:
         state["notes"].append(f"Scored the closest {match.CAP} of {len(fresh)} new jobs. Search again to score more.")
         fresh = fresh[:match.CAP]
     vague = [j for j in fresh if j.get("detail")]
     ats.fill_details(fresh)  # this can reveal the real place
     gone = {id(j) for j in vague} - {id(j) for j in sources.local_only(vague, areas, remote)}
-    fresh = [j for j in fresh if id(j) not in gone]
+    fresh = [j for j in fresh if id(j) not in gone and not too_old(j)]
     stage("sort", text="Reading descriptions")
     nearby.fill_text(fresh)
     ready = []
@@ -136,7 +162,7 @@ def finish(found, origin, profile, areas, remote, since=0):
     if _stop.is_set():
         return
     stage("sort", "done", f"{saved} new {'match' if saved == 1 else 'matches'}")
-    best = db.to_check(match.DEEP, since)
+    best = db.to_check(match.DEEP, since)  # older ones can be compared one by one in See match
     if best:
         stage("check", text="Line by line", total=len(best))
         error = match.check(best, lambda n: (
@@ -157,24 +183,55 @@ def search(profile, places, radius, remote, enabled, new=False):
     if db.list_jobs():  # on the very first search everything is new, so nothing is flagged
         db.put("new_since", began)
     areas = [geo.locate(p, radius) for p in places]
-    found = []
+    found, slow, reader = [], [], None
     for name in names:
         if _stop.is_set():
             return
+        if name == "linkedin":
+            reader = threading.Thread(target=_linkedin, args=(list(found), slow, profile, places, areas, radius, remote, new), daemon=True)
+            reader.start()
+            continue
         got, problem = _one_feed(name, profile, places, areas, radius, remote, new)
         found += got
         count = f"{len(got):,} {'new ' if new else ''}{'listing' if len(got) == 1 else 'listings'}"
         stage(name, "failed" if problem else "done", f"{count}. {problem}" if problem and got else problem or count)
+    if reader:
+        reader.join()
+        found += slow
     if _stop.is_set():
         return
+    found = [j for j in found if not too_old(j)]
     if not remote:
         found = [j for j in found if not j.get("remote")]
     if found:
         stage("sort", text="Removing repeats")
-        finish(found, "boards", profile, areas, remote, began if new else 0)
+        finish(found, "boards", profile, areas, remote, began)
     for key in ("sort", "check"):
         if any(s["key"] == key and s["status"] in ("waiting", "now") for s in state["stages"]) and not _stop.is_set():
             stage(key, "done", "Nothing new")
+
+
+def _linkedin(others, out, *args):
+    """Slow on purpose, so it runs while local employers are searched. Then reads what it can on Indeed."""
+    profile, areas, remote, new = args[0], args[2], args[4], args[5]
+    try:
+        jobs, problem = _one_feed("linkedin", {**profile, "li_pages": max(2, sources.LINKEDIN_PAGES // len(areas))}, *args[1:])
+        if not jobs:
+            return stage("linkedin", "failed" if problem else "done", problem or "Nothing new")
+        out += jobs  # first, so nothing below can lose them
+        have = {db.dedupe_key(j) for j in others if j.get("description")}
+        todo = []
+        for j in sources.local_only([j for j in jobs if match.related(j, profile) and not match.rule_out(j) and not too_old(j)], areas, remote):
+            old = db.known(j)
+            if db.dedupe_key(j) not in have and not (old and old["hidden_reason"] != match.NO_TEXT):
+                todo.append(j)
+        stage("linkedin", text="Looking for descriptions on Indeed")
+        read = sources.linkedin_twins(todo)
+        stage("linkedin", "done", f"{len(jobs)} {'new ' if new else ''}{'listing' if len(jobs) == 1 else 'listings'}, {read} with descriptions"
+              + (". " + problem if problem else ""))
+    except Exception:
+        traceback.print_exc()
+        stage("linkedin", "failed", "Something broke")
 
 
 def _one_feed(name, profile, places, areas, radius, remote, new):
@@ -205,7 +262,7 @@ def _one_feed(name, profile, places, areas, radius, remote, new):
     if name != "employers":
         out = boards()
         if name == "linkedin" and not problems and sources.linkedin_blocked():
-            problems.append("LinkedIn cut us off. The rest are read next time.")
+            problems.append("LinkedIn stopped us early")
         return out, problems[0] if problems else ""
     with ThreadPoolExecutor(2) as ex:
         web = ex.submit(boards)

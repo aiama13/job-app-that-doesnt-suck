@@ -154,6 +154,17 @@ def search(new: bool = False):
     return {"ok": True}
 
 
+@app.post("/api/jobs/{jid}/check")
+def check_one(jid: str):
+    job = next((j for j in db.list_jobs() if j["id"] == jid), None)
+    if not job or not job["description"]:
+        raise HTTPException(404, "No description to compare.")
+    error = match.check([job], skipped=settings().skipped)
+    if error:
+        raise HTTPException(400, error)
+    return {"ok": True}
+
+
 @app.get("/api/usage")
 def usage(fresh: bool = False):
     with _usage:

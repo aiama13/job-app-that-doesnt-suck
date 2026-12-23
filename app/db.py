@@ -109,12 +109,15 @@ def tidy():
         with conn() as c:
             n = c.execute("DELETE FROM pulls WHERE at<?", ago(3)).rowcount
             n += c.execute("DELETE FROM jobs WHERE status='new' AND first_seen<?", ago(45)).rowcount
+            n += c.execute("DELETE FROM jobs WHERE status='new' AND posted<date('now','localtime','-14 days') AND posted!=''").rowcount
+            c.execute("UPDATE jobs SET hidden_reason='Older than 2 weeks' WHERE status='new' AND hidden_reason IS NULL "
+                      "AND COALESCE(posted,'')='' AND first_seen<?", ago(14))  # no date given: go by when it was found
             # hidden jobs keep a small record so they don't come back as new
             n += c.execute("UPDATE jobs SET description=NULL, checks=NULL, matches=NULL WHERE status='dismissed' "
                            "AND description IS NOT NULL AND first_seen<?", ago(45)).rowcount
             n += c.execute("DELETE FROM companies WHERE checked_at<?", ago(90)).rowcount
             n += c.execute("DELETE FROM kv WHERE at<? AND (key LIKE 'types:%' OR key LIKE 'picks:%' OR key LIKE 'webemp:%' "
-                           "OR key LIKE 'area%')", ago(30)).rowcount
+                           "OR key LIKE 'area%' OR key LIKE 'page:%')", ago(30)).rowcount
         if n:
             conn().execute("VACUUM")
     return n
@@ -179,14 +182,6 @@ def to_check(limit, since=0):
 def save_check(jid, checks, fit):
     with _lock, conn() as c:
         c.execute("UPDATE jobs SET checks=?, fit=? WHERE id=?", (json.dumps(checks), fit, jid))
-
-
-def unread(source, reason):
-    """Jobs set aside only because their text could not be read yet."""
-    with _lock:
-        rows = conn().execute("SELECT * FROM jobs WHERE source=? AND hidden_reason=? AND status='new' "
-                              "ORDER BY first_seen DESC LIMIT 40", (source, reason)).fetchall()
-    return [{**dict(r), "hidden_reason": None, "far": bool(r["remote"])} for r in rows]
 
 
 def delete_job(jid):
