@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job App That Doesn't Suck</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1><img src="pup.svg" alt="">Job App That Doesn't Suck</h1></header>
+<main>
+  <details id="cv" class="panel">
+    <summary><strong>Resume</strong><span id="cv-brief" class="chips"></span></summary>
+    <div class="inside">
+      <div>
+        <input id="file" type="file" accept=".pdf,.docx">
+        <label id="drop" for="file"><img src="pup.svg" alt=""><strong id="drop-title">Add resume</strong><span id="drop-hint">PDF or Word. Drop it here or click.</span></label>
+        <div id="found" hidden><h2>Keywords found</h2><div id="skills" class="chips"></div></div>
+      </div>
+      <div id="parsed" hidden><h2>Resume text</h2><pre id="resume-text"></pre></div>
+    </div>
+  </details>
+  <details id="wants" class="panel">
+    <summary><strong>Looking for</strong><span id="brief" class="chips"></span></summary>
+    <div class="inside">
+      <section class="set"><h2>Job titles</h2><p class="hint">Found in your resume. Add or remove any.</p><div id="titles" class="chips"></div></section>
+      <section class="set"><h2>Locations</h2><p class="hint">Up to 5 places</p><div id="places" class="chips"></div>
+        <div class="row">
+          <label class="field">Distance<select id="radius"><option value="5">5 miles</option><option value="10">10 miles</option><option value="25">25 miles</option><option value="50">50 miles</option></select></label>
+          <label class="check"><input id="remote" type="checkbox"> Include remote</label>
+        </div>
+      </section>
+      <section class="set"><h2>Keywords used to match</h2><p class="hint"><span class="chip cv">Pink</span> came from your resume. Add or remove any.</p><div id="keywords" class="chips"></div></section>
+      <section class="set"><h2>Where to search</h2><p class="hint">Click to turn on or off</p><div id="sources" role="group" aria-label="Where to search"></div></section>
+    </div>
+  </details>
+  <div id="app" hidden>
+    <section id="action">
+      <button id="go" class="primary" title="Searches everything that is turned on. About 8 minutes with all three.">Find jobs</button>
+      <button id="go-new" class="primary second" title="Asks Indeed and LinkedIn only for jobs posted since the last search. Uses very little Claude.">Check for new jobs</button>
+      <button id="stop" class="plain" hidden>Stop</button>
+    </section>
+    <ol id="stages" role="status" hidden></ol>
+    <p id="notes" hidden></p>
+    <details id="companies" hidden><summary></summary><ul></ul></details>
+    <nav id="views" role="tablist"></nav>
+    <div id="tools">
+      <strong id="count"></strong>
+      <button id="clear" class="plain">Clear filters</button>
+      <details id="cols"><summary>Columns</summary><div></div></details>
+    </div>
+    <div id="wrap"><table><thead><tr id="heads"></tr><tr id="filters"></tr></thead><tbody id="rows"></tbody></table><p id="empty" hidden></p></div>
+  </div>
+</main>
+<dialog id="apply"><form method="dialog">
+  <h2>Applied</h2>
+  <p id="apply-job"></p>
+  <label class="field">Date<input id="apply-date" type="date" required></label>
+  <label class="field">Notes<textarea id="apply-notes" rows="6" maxlength="5000" placeholder="Contact, follow-up date, resume used"></textarea></label>
+  <div class="chips"><button class="primary" value="save">Save</button><button class="act no" value="cancel" formnovalidate>Cancel</button></div>
+</form></dialog>
+<aside id="usage" title="Refreshes every 2 minutes" hidden><strong>Claude left</strong><div></div></aside>
+<div id="toast" role="alert" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

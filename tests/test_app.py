@@ -1,0 +1,568 @@
+import io
+import json
+import os
+import tempfile
+
+import pytest
+
+os.environ["JOBFINDER_DATA"] = tempfile.mkdtemp()  # never touch her real data
+
+from app import ats, browser, claude, db, geo, match, nearby, net, pipeline, resume, sources
+
+
+@pytest.fixture(autouse=True)
+def fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    monkeypatch.setattr(db, "_conn", None)
+    yield
+    if db._conn:
+        db._conn.close()
+
+
+AREA = {"key": "k", "label": "Newark, NJ", "states": ["NJ", "NY"], "towns": {"Newark": 0, "Jersey City": 6, "Manhattan": 9},
+        "radius": 10, "lat": 40.7, "lon": -74.1}
+MORE = {"matches": [], "work_style": "hybrid", "portfolio": True, "pay": "$20 / hour", "software": ["Figma", "Canva"]}
+PROFILE = {"titles": ["Marketing Assistant"], "skills": ["Canva"], "summary": "s", "location": ""}
+
+
+def job(**k):
+    return {"title": "Marketing Assistant", "company": "Acme Inc", "location": "Newark, NJ",
+            "url": "https://x.com/1", "source": "Indeed", "direct": 0, **k}
+
+
+@pytest.mark.parametrize("loc,want", [
+    ("Newark, NJ", True), ("Newark, DE", False), ("Austin, TX; Jersey City, New Jersey", True),
+    ("", None), ("2 Locations", None), ("London, UK", False), ("Newark", True), ("Greater Newark Area", True)])
+def test_in_area(loc, want):
+    assert geo.in_area(loc, AREA) is want
+
+
+def test_states():
+    assert geo.states_in("Charleston, West Virginia") == {"WV"}
+    assert geo.states_in("Washington, DC") == {"DC"}
+    assert geo.states_in("New York, NY") == {"NY"}
+
+
+@pytest.mark.parametrize("html,want", [
+    ('src="https://boards.greenhouse.io/embed/job_board/js?for=acme"', ("greenhouse", "acme")),
+    ("https://job-boards.greenhouse.io/acme/jobs/12", ("greenhouse", "acme")),
+    ("https://jobs.lever.co/acme/abc", ("lever", "acme")),
+    ("https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/x", ("workday", "acme.wd5.myworkdayjobs.com/en-US/Careers")),
+    ("https://apply.workable.com/acme/j/1", ("workable", "acme")),
+    ("https://example.com/careers", None)])
+def test_detect(html, want):
+    assert ats.detect(html) == want
+
+
+def test_rules():
+    assert match.rule_out(job(title="Senior Marketing Manager")) == "Too senior"
+    assert match.rule_out(job(title="Assistant to the Director")) is None
+    assert match.rule_out(job(title="Lead Generation Rep")) is None
+    assert "scam" in match.rule_out(job(description="Contact our HR on Telegram for an interview"))
+    assert "scam" in match.rule_out(job(description="We will mail a check to buy equipment"))
+    assert match.rule_out(job(description="Manage our WhatsApp and Instagram channels. Health benefits.")) is None
+
+
+def test_dedupe_prefers_employer_link():
+    assert db.save_job(job())
+    assert not db.save_job(job(url="https://acme.com/j", company="Acme", direct=1, source="Employer site"))
+    rows = db.list_jobs()
+    assert len(rows) == 1 and rows[0]["url"] == "https://acme.com/j"
+
+
+def test_new_resume_keeps_saved():
+    db.save_job(job())
+    db.save_job(job(title="Other", url="https://x.com/2"))
+    db.set_status(db.job_id("https://x.com/1"), "applied")
+    db.clear_new_jobs()
+    assert [j["status"] for j in db.list_jobs()] == ["applied"]
+
+
+def test_score(monkeypatch):
+    def fake(prompt, *a, **k):
+        return {"jobs": [
+            {"n": 0, "fit": 90, "reason": "r", "min_years": 0, "kind": "full_time", "concern": "", "likely_scam": False, "tied_to_place": True, **MORE},
+            {"n": 1, "fit": 80, "reason": "r", "min_years": 5, "kind": "full_time", "concern": "", "likely_scam": False, "tied_to_place": True, **MORE}]}
+    monkeypatch.setattr(claude, "ask", fake)
+    n, err = match.score([job(), job(title="B", url="https://x.com/2")], PROFILE)
+    assert (n, err) == (1, None)
+    assert {j["hidden_reason"] for j in db.list_jobs()} == {None, "Wants 5+ years"}
+
+
+def test_score_reports_failure(monkeypatch):
+    def boom(*a, **k):
+        raise claude.ClaudeError("limit")
+    monkeypatch.setattr(claude, "ask", boom)
+    assert match.score([job()], PROFILE) == (0, "limit")
+    assert db.list_jobs() == []
+
+
+def test_prepare_drops_bad_links():
+    assert pipeline.prepare([job(url="javascript:alert(1)"), job(title=None)], "boards") == []
+
+
+def test_made_up_links_ignored():
+    log = json.dumps("see https://jobs.lever.co/real/1")
+    assert sources.find_boards(log, ["https://jobs.lever.co/real/1", "https://jobs.lever.co/fake/1"]) == {("lever", "real")}
+
+
+def test_private_addresses_refused():
+    for u in ("http://127.0.0.1/", "http://192.168.1.1/", "file:///etc/passwd", "http://localhost:8321/"):
+        with pytest.raises(net.FetchError):
+            net.check_public(u)
+
+
+def test_careers_links():
+    html = '<a href="/about">About</a><a href="/careers">Careers</a><a href="/blog/job-tips">Job tips</a>'
+    assert nearby.careers_links(nearby.links(html, "https://a.com/"), "https://a.com/")[0] == "https://a.com/careers"
+
+
+def test_docx():
+    import docx
+    d = docx.Document()
+    d.add_heading("Jamie Example", 1)
+    d.add_paragraph("Marketing student with experience in social media and event planning. " * 3)
+    d.add_paragraph("Ran a campus club", style="List Bullet")
+    b = io.BytesIO()
+    d.save(b)
+    md = resume.to_markdown("r.docx", b.getvalue())
+    assert "# Jamie Example" in md and "* Ran a campus club" in md
+
+
+def test_bad_files():
+    for name, data in (("r.txt", b"hi"), ("r.pdf", b"not a pdf"), ("r.docx", b"nope")):
+        with pytest.raises(resume.ResumeError):
+            resume.to_markdown(name, data)
+
+
+def test_contact_removed():
+    assert resume.strip_contact("a@b.com (303) 555-0199 2023-2027").strip() == "2023-2027"
+
+
+def test_other_sites_blocked():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+    assert c.get("/api/state").status_code == 200
+    assert c.post("/api/stop", headers={"Origin": "https://evil.com"}).status_code == 403
+    assert c.get("/api/state", headers={"Host": "evil.com"}).status_code == 403
+    assert c.post("/api/search").status_code == 400
+
+
+def test_pdf_keeps_every_line():
+    import pymupdf
+    lines = ["Education", "Barista, Campus Coffee", "\u2022 Trained five new staff", "Skills", "Canva and Excel"] + [
+        f"\u2022 Wrote newsletter number {i} for the local arts group" for i in range(5)]
+    d = pymupdf.open()
+    p = d.new_page()
+    for i, t in enumerate(lines):
+        p.insert_text((50, 60 + 22 * i), t)
+    md = resume.to_markdown("r.pdf", d.tobytes())
+    assert "Trained five new staff" in md and "number 4" in md
+    assert resume.missing_words("alpha beta", "alpha") == 0.5
+
+
+def test_locate_uses_town_list(monkeypatch):
+    monkeypatch.setattr(geo, "_nominatim", lambda *a, **k: [{"lat": "40.7357", "lon": "-74.1724", "address": {
+        "city": "Newark", "ISO3166-2-lvl4": "US-NJ"}}])
+    a = geo.locate("Newark, NJ", 10)
+    assert a["label"] == "Newark, NJ" and a["states"] == ["NJ", "NY"]
+    assert {"Jersey City", "Elizabeth", "Manhattan"} <= set(a["towns"]) and "Princeton" not in a["towns"]
+
+
+def test_far_job_must_be_remote(monkeypatch):
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: {"jobs": [{
+        "n": 0, "fit": 90, "reason": "", "min_years": 0, "kind": "full_time", "concern": "", "likely_scam": False,
+        "tied_to_place": True, **MORE}]})
+    match.score([job(far=True)], PROFILE)
+    assert db.list_jobs()[0]["hidden_reason"] == "Not really remote"
+
+
+def test_related():
+    assert match.related(job(title="Marketing Interns"), PROFILE)
+    assert not match.related(job(title="Diesel Mechanic"), PROFILE)
+
+
+def test_one_employer_source_is_enough(monkeypatch):
+    def busy(*a):
+        raise geo.GeoError("busy")
+    monkeypatch.setattr(nearby, "map_employers", busy)
+    monkeypatch.setattr(nearby, "web_employers", lambda p, a: [{"domain": "a.com", "distance": 1}])
+    assert nearby.local_employers(PROFILE, AREA) == ([{"domain": "a.com", "distance": 1}], ["busy"])
+
+
+def test_one_employer_cannot_flood():
+    many = [job(title=f"Marketing Assistant {i}") for i in range(30)] + [job(company="Other")]
+    assert len(match.shortlist(many, PROFILE)) == match.PER_EMPLOYER + 1
+
+
+def test_map_employers(monkeypatch):
+    monkeypatch.setattr(geo, "_overture", lambda *a: [
+        ("Studio", "www.studio.com/about", "design_service", 40.71, -74.1, "Newark"),
+        ("Studio Two", "https://jobs.studio.com", "design_service", 40.71, -74.1, "Newark"),
+        ("Second", "https://second.com", "design_service", 40.71, -74.1, "Newark"),
+        ("Page Only", "https://www.facebook.com/x", "museum", 40.71, -74.1, "Newark"),
+        ("Far", "https://far.com", "museum", 41.5, -74.1, "Far"),
+        ("Museum", "https://museum.org", "museum", 40.72, -74.1, "Newark")])
+    got = geo.employers(AREA, ["design_service", "museum"])
+    assert [(c["domain"], c["distance"]) for c in got] == [("studio.com", 0.7), ("museum.org", 1.4), ("second.com", 0.7)]
+
+
+def test_only_real_business_types_used(monkeypatch):
+    used = []
+    monkeypatch.setattr(geo, "business_types", lambda a: [("museum", 5), ("bank", 9)])
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: {"types": ["museum", "made_up"]})
+    monkeypatch.setattr(geo, "employers", lambda a, types: used.extend(types) or [])
+    nearby.map_employers(PROFILE, AREA)
+    assert used == ["museum"]
+
+
+@pytest.mark.parametrize("text,want", [
+    ("2026-12-01T10:00:00Z", "2026-12-01"), ("Posted Today", "2026-12-22"), ("Posted Yesterday", "2026-12-21"),
+    ("Posted 3 Days Ago", "2026-12-19"), ("Posted 30+ Days Ago", "2026-11-22"), ("", None), (None, None)])
+def test_post_date(text, want):
+    from datetime import date
+    assert pipeline.post_date(text, date(2026, 12, 22)) == want
+
+
+def test_linkedin_page():
+    page = ('<div class="show-more-less-html__markup x"><p>Make</p><p>posters</p></div>'
+            '<li class="description__job-criteria-item"><h3>Employment type</h3><span>Part-time</span></li>')
+    assert sources.parse_linkedin(page) == ("Make posters", "part_time")
+
+
+def test_linkedin_stops_when_told(monkeypatch):
+    calls = []
+
+    class R:
+        status_code = 429
+
+    monkeypatch.setattr(net.client, "get", lambda u, **k: calls.append(u) or R())
+    jobs = [job(url=f"https://www.linkedin.com/jobs/view/{i}", title=f"T{i}") for i in range(5)]
+    sources.linkedin_details(jobs)
+    assert len(calls) == 1
+    with pytest.raises(sources.Resting):
+        sources.linkedin(PROFILE, AREA, True)
+
+
+def test_repeat_fills_gaps():
+    out = pipeline.prepare([job(url="https://acme.com/j", direct=1), job(salary="$44", posted="2026-12-20")], "boards")
+    assert len(out) == 1
+    assert (out[0]["url"], out[0]["salary"], out[0]["posted"]) == ("https://acme.com/j", "$44", "2026-12-20")
+
+
+def test_years_saved(monkeypatch):
+    def fake(*a, **k):
+        base = {"fit": 80, "reason": "", "kind": "full_time", "concern": "", "likely_scam": False, "tied_to_place": True, **MORE}
+        return {"jobs": [{"n": 0, "min_years": 1, **base}, {"n": 1, "min_years": -1, **base}]}
+    monkeypatch.setattr(claude, "ask", fake)
+    match.score([job(description="1 year"), job(title="B", url="https://x.com/2", description="x")], PROFILE)
+    assert {j["title"]: j["min_years"] for j in db.list_jobs()} == {"Marketing Assistant": 1, "B": None}
+
+
+def test_excerpt_keeps_duties_and_late_requirements():
+    text = ("About us. " * 400 + "Responsibilities: design social graphics. " + "Benefits. " * 500
+            + "Requirements: 4+ years of design experience. " + "Perks. " * 100)
+    got = match.excerpt(text)
+    assert "design social graphics" in got and "4+ years of design experience" in got and len(got) < 5500
+    assert match.excerpt(None) == "none"
+
+
+def test_browser_follows_to_hiring_system(monkeypatch):
+    pages = {
+        "https://a.org/careers": {"links": [("News", "https://a.org/news"), ("Apply", "https://recruiting.paylocity.com/x")], "text": "Join us"},
+        "https://recruiting.paylocity.com/x": {"links": [("Designer", "https://recruiting.paylocity.com/x/1")], "text": "Designer"}}
+    opened = []
+
+    def render(u):
+        opened.append(u)
+        return {"url": u, "requests": [], **pages[u]}
+    monkeypatch.setattr(browser, "render", render)
+    monkeypatch.setattr(nearby, "read_page", lambda c, u, t, ls: [job()] if "paylocity" in u else [])
+    js, page = nearby.open_in_browser({"name": "A"}, PROFILE, "https://a.org/careers")
+    assert len(js) == 1 and opened == list(pages) and page == opened[-1]
+
+
+def test_browser_refuses_home_network(monkeypatch):
+    monkeypatch.setattr(net, "allowed", lambda u: True)
+    with pytest.raises(net.FetchError):
+        browser.render("http://127.0.0.1:8321/")
+
+
+def test_hosts():
+    assert nearby.hosted("https://www.paycomonline.net/v4/x") and nearby.hosted("https://workforcenow.adp.com/x")
+    assert not nearby.hosted("https://notadp.com/x")
+
+
+def test_table_details_saved(monkeypatch):
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: {"jobs": [{
+        "n": 0, "fit": 80, "reason": "", "min_years": 0, "kind": "full_time", "concern": "", "likely_scam": False,
+        "tied_to_place": True, **MORE}]})
+    match.score([job(description="x")], PROFILE)
+    j = db.list_jobs()[0]
+    assert (j["work_style"], j["portfolio"], j["software"], j["salary"]) == ("hybrid", 1, "Figma, Canva", "$20 / hour")
+
+
+def test_matches_must_be_in_both():
+    pairs = [{"resume": "email newsletter", "job": "email campaigns"}, {"resume": "Blender", "job": "3D"},
+             {"resume": "Canva", "job": "made up phrase"}]
+    got = match.real_matches(pairs, ["Canva", "Excel"], "Wrote weekly email newsletter in Canva and Excel",
+                             "You will run email campaigns, use canva, and excellent writing. 3D a plus")
+    assert got == [{"resume": "email newsletter", "job": "email campaigns"}, {"resume": "Canva", "job": "Canva"}]
+
+
+def need(**k):
+    return {"need": "Canva", "quote": "comfort with Canva", "must": True, "evidence": "Canva", "level": "strong", **k}
+
+
+def test_claims_are_verified():
+    got = match.verified([need(), need(evidence="Blender"), need(quote="never said"), need(evidence="", level="missing")],
+                         "Made posts in Canva", "You need comfort with Canva.")
+    assert [(n["level"], n["evidence"]) for n in got] == [("strong", "Canva"), ("missing", ""), ("missing", "")]
+
+
+def test_check_score():
+    assert match.check_score([need(), need(level="missing")]) == 50
+    assert match.check_score([need(), need(level="missing", must=False)]) == 67
+    assert match.check_score([need(level="partial")]) == 50
+
+
+def test_check_sets_score(monkeypatch):
+    db.put("resume", {"name": "r", "markdown": "Made posts in Canva"})
+    db.save_job(job(fit=90, description="You need comfort with Canva. " * 20))
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: {"jobs": [{"n": 0, "needs": [
+        need(), need(level="missing", evidence=""), need(level="partial"), need(quote="made up")]}]})
+    assert match.check(db.to_check(5)) is None
+    assert db.list_jobs()[0]["fit"] == 50 and db.to_check(5) == []
+
+
+def test_indeed_pulls_every_title_and_drops_old(monkeypatch):
+    calls = []
+
+    def fake(site, title, area, far, wanted, new=False, **k):
+        calls.append((title, far, wanted))
+        return [job(posted="2020-01-01", far=far, description=""), job(posted="", far=far, description="on site")]
+    monkeypatch.setattr(sources, "_scrape", fake)
+    got = sources.indeed({"titles": ["A", "B"]}, AREA, True)
+    assert calls == [("A", False, 1000), ("A", True, 1000), ("B", False, 1000), ("B", True, 1000)]
+    assert len(got) == 2
+
+
+def test_usage_text():
+    got = claude.parse_usage("Current session: 59% used · 2h 18m of 5h · resets Dec 22, 10:10pm (America/New_York)\n"
+                             "Current week (all models): 13% used · resets Dec 25, 8am (America/New_York)")
+    assert got == [{"name": "Right now", "left": 41, "resets": "Dec 22, 10:10pm"},
+                   {"name": "This week", "left": 87, "resets": "Dec 25, 8am"}]
+    assert claude.parse_usage("") == []
+
+
+def test_no_description_is_never_a_match(monkeypatch):
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: pytest.fail("should not be scored"))
+    pipeline.finish([job(description="Short.")], "boards", PROFILE, [AREA], True)
+    assert db.list_jobs()[0]["hidden_reason"] == match.NO_TEXT
+    # readable next time: gets another chance
+    assert len(pipeline.prepare([job(description="long " * 100)], "boards")) == 1
+
+
+def test_several_places():
+    denver = {**AREA, "label": "Denver, CO", "states": ["CO"], "towns": {"Denver": 0}}
+    got = sources.local_only([job(location="Denver, CO"), job(), job(location="Austin, TX"), job(location="")], [AREA, denver], False)
+    assert [j["location"] for j in got] == ["Denver, CO", "Newark, NJ", ""]
+
+
+def test_keywords_count_as_related():
+    assert match.related(job(title="Typography Specialist"), {**PROFILE, "keywords": ["typography"]})
+    assert not match.related(job(title="Typography Specialist"), PROFILE)
+
+
+def test_pulls_are_reused():
+    calls = []
+
+    def fetch():
+        calls.append(1)
+        return [{"title": "A"}] if len(calls) > 1 else []
+    assert db.saved_pull("k", 60, fetch) == []  # empty answers are asked again
+    assert db.saved_pull("k", 60, fetch) == db.saved_pull("k", 60, fetch) == [{"title": "A"}]
+    assert len(calls) == 2
+    db.saved_pull("k", -1, fetch)
+    assert len(calls) == 3
+
+
+def test_applied_notes_and_restart():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+    db.save_job(job())
+    db.saved_pull("k", 60, lambda: [{"title": "A"}])
+    jid = db.job_id("https://x.com/1")
+    body = {"status": "applied", "applied_on": "2026-12-22", "notes": "Spoke to Sam"}
+    assert c.put(f"/api/jobs/{jid}", json=body).status_code == 200
+    assert c.put(f"/api/jobs/{jid}", json={"status": "nonsense"}).status_code == 422
+    db._conn.close()  # the app stops and starts
+    db._conn = None
+    j = db.list_jobs()[0]
+    assert (j["status"], j["applied_on"], j["notes"]) == ("applied", "2026-12-22", "Spoke to Sam")
+    assert db.saved_pull("k", 60, lambda: pytest.fail("asked again")) == [{"title": "A"}]
+    db.clear_new_jobs()
+    assert not db.save_job(job()) and len(db.list_jobs()) == 1  # never comes back as new
+
+
+def test_cleanup():
+    for i, status in enumerate(["new", "applied", "dismissed", "new"]):
+        db.save_job(job(title=f"T{i}", url=f"https://x.com/{i}", description="text"))
+        db.set_status(db.job_id(f"https://x.com/{i}"), status, notes="n")
+    with db.conn() as c:
+        c.execute("UPDATE jobs SET first_seen=0 WHERE title!='T3'")
+    db.saved_pull("k", 60, lambda: [1])
+    db.tidy()
+    assert {j["title"]: j["description"] for j in db.list_jobs()} == {"T1": "text", "T2": None, "T3": "text"}
+    assert not db.save_job(job(title="T2", url="https://x.com/2"))
+    assert db.saved_pull("k", 60, lambda: [2]) == [1]
+
+
+@pytest.mark.parametrize("on, asked", [(["indeed"], ["indeed"]), (["employers"], ["employers", "nearby"]),
+                                       (["indeed", "linkedin", "employers"], ["employers", "indeed", "linkedin", "nearby"])])
+def test_only_feeds_turned_on_are_searched(monkeypatch, on, asked):
+    ran, got = [], []
+    for s in sources.SOURCES:
+        monkeypatch.setattr(sources, s, lambda *a, s=s: ran.append(s) or [job()])
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    monkeypatch.setattr(pipeline, "_nearby", lambda *a: ran.append("nearby") or [job()])
+    monkeypatch.setattr(pipeline, "finish", lambda found, *a: got.extend(found))
+    pipeline._stop.clear()
+    pipeline.search(PROFILE, ["Denver, CO"], 10, True, on)
+    assert sorted(ran) == asked and len(got) == len(asked)
+    assert [j.get("origin") for j in got].count("nearby") == asked.count("nearby")
+
+
+def test_busy_map_keeps_other_feeds(monkeypatch):
+    def busy(*a):
+        raise geo.GeoError("busy")
+    got = []
+    monkeypatch.setattr(sources, "indeed", lambda *a: [job()])
+    monkeypatch.setattr(sources, "employers", lambda *a: [])
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    monkeypatch.setattr(pipeline, "_nearby", busy)
+    monkeypatch.setattr(pipeline, "finish", lambda found, *a: got.extend(found))
+    pipeline._stop.clear()
+    pipeline.search(PROFILE, ["Denver, CO"], 10, True, ["indeed", "employers"])
+    assert len(got) == 1
+
+
+def test_removed_feeds_are_dropped():
+    from app.main import Settings
+    assert Settings(sources=["dice", "indeed"]).sources == ["indeed"]
+
+
+@pytest.mark.parametrize("title, desc, out", [
+    ("Volunteer Social Media & Website Coordinator", "", True), ("Graphic Design Volunteer", "", True),
+    ("Volunteer: Photographer", "", True), ("Designer", "This is a volunteer position.", True),
+    ("Designer", "This role is unpaid.", True), ("Designer", "You will work on a volunteer basis.", True),
+    ("Volunteer Coordinator", "", False), ("Volunteer and Events Manager", "", False),
+    ("Designer", "Benefits: paid volunteer days and unpaid time off.", False),
+    ("Marketing Assistant", "Help recruit volunteers for our volunteer program.", False)])
+def test_volunteer_jobs_filtered(title, desc, out):
+    assert (match.rule_out(job(title=title, description=desc)) == match.VOLUNTEER) is out
+
+
+def test_saved_volunteer_jobs_set_aside():
+    db.save_job(job(title="Design Volunteer"))
+    db.save_job(job(title="Designer", url="https://x.com/2"))
+    assert db.set_aside(lambda j: match.VOLUNTEER if match.volunteer(j["title"], "") else None) == 1
+    assert {j["title"]: j["hidden_reason"] for j in db.list_jobs()} == {"Design Volunteer": match.VOLUNTEER, "Designer": None}
+
+
+def test_resume_suggests_titles_but_keeps_edits(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+    found = {"titles": ["Designer"], "skills": ["Canva"], "summary": "s", "location": "Denver, CO"}
+    monkeypatch.setattr(resume, "to_markdown", lambda *a: "# Resume")
+    monkeypatch.setattr(resume, "build_profile", lambda md: dict(found))
+
+    def put():
+        assert c.post("/api/resume", files={"file": ("r.pdf", b"x")}).status_code == 200
+        s = c.get("/api/state").json()["settings"]
+        return s["titles"], s["places"]
+    assert put() == (["Designer"], ["Denver, CO"])
+    found.update(titles=["Animator"], location="Reno, NV")
+    assert put() == (["Animator"], ["Denver, CO"])  # not edited, so the new resume's titles are used
+    s = c.get("/api/state").json()["settings"]
+    c.put("/api/settings", json={**s, "titles": ["Illustrator"]})
+    assert put() == (["Illustrator"], ["Denver, CO"])
+    sent = []
+    monkeypatch.setattr(pipeline, "start", lambda kind, fn, profile, *a: sent.append(profile) or True)
+    assert c.post("/api/search").status_code == 200
+    assert sent[0]["titles"] == ["Illustrator"] and sent[0]["skills"] == ["Canva"]
+
+
+def test_new_pull_asks_only_for_recent_and_keeps_the_rest():
+    asked = []
+
+    def fetch(hours):
+        asked.append(hours)
+        return [{"url": "b" if hours else "a"}]
+    assert db.new_pull("k", fetch) == [{"url": "a"}]  # nothing saved yet: full pull
+    with db.conn() as c:
+        c.execute("UPDATE pulls SET at=at-3*3600-60")
+    assert db.new_pull("k", fetch) == [{"url": "b"}]
+    assert asked == [None, 5]
+    assert db.saved_pull("k", 60, lambda: pytest.fail("asked again")) == [{"url": "b"}, {"url": "a"}]
+
+
+def test_linkedin_asks_once_for_all_titles(monkeypatch):
+    asked = []
+    monkeypatch.setattr(sources, "_ask", lambda site, title, area, far, wanted, **k: asked.append((title, far, k)) or [])
+    monkeypatch.setattr(geo.stop, "wait", lambda s: None)
+    sources.linkedin({**PROFILE, "titles": ["A", "B", "C", "D"]}, AREA, True)
+    assert [(t, far) for t, far, _ in asked] == [('"A" OR "B" OR "C" OR "D"', False), ('"A" OR "B" OR "C" OR "D"', True)]
+
+
+def test_new_search_skips_local_and_flags_only_new(monkeypatch):
+    ran = []
+    db.save_job(job(title="Old", url="https://x.com/old"))
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    monkeypatch.setattr(sources, "indeed", lambda p, a, r, new, tell: ran.append(("indeed", new)) or [job()])
+
+    def rest(*a):
+        raise sources.Resting("Blocked by LinkedIn. Try again in 9 min.")
+    monkeypatch.setattr(sources, "linkedin", rest)
+    monkeypatch.setattr(pipeline, "_nearby", lambda *a: pytest.fail("local search ran"))
+    monkeypatch.setattr(pipeline, "finish", lambda found, o, p, a, r, since: [db.save_job({**j, "origin": o}) for j in found])
+    pipeline._stop.clear()
+    pipeline.search(PROFILE, ["Denver, CO"], 10, True, ["indeed", "linkedin", "employers"], True)
+    assert ran == [("indeed", True)]
+    lines = {s["key"]: (s["status"], s["text"]) for s in pipeline.state["stages"]}
+    assert lines["indeed"] == ("done", "1 new listing")
+    assert lines["linkedin"] == ("failed", "Blocked by LinkedIn. Try again in 9 min.")
+    assert "employers" not in lines
+    since = db.get("new_since")
+    assert [j["title"] for j in db.list_jobs() if j["first_seen"] >= since] == ["Marketing Assistant"]
+
+
+def test_removed_keywords_are_not_used(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+    db.put("profile", {**PROFILE, "skills": ["Canva", "Excel"]})
+    c.put("/api/settings", json={"titles": ["A"], "places": ["B"], "skipped": ["excel"]})
+    sent = []
+    monkeypatch.setattr(pipeline, "start", lambda kind, fn, profile, *a: sent.append((profile, a[-1])) or True)
+    assert c.post("/api/search?new=true").status_code == 200
+    assert sent[0][0]["skills"] == ["Canva"] and sent[0][1] is True
+    assert "excel" in match._leave_out(sent[0][0]["skipped"])
+
+
+def test_date_is_never_in_the_future():
+    from datetime import date
+    assert pipeline.post_date("2026-12-23", date(2026, 12, 22)) == "2026-12-22"
+
+
+def test_unread_linkedin_jobs_are_tried_again(monkeypatch):
+    db.save_job(job(url="https://www.linkedin.com/jobs/view/7", source="LinkedIn", hidden_reason=match.NO_TEXT))
+    monkeypatch.setattr(sources, "_ask", lambda *a, **k: [])
+    monkeypatch.setattr(geo.stop, "wait", lambda s: None)
+    monkeypatch.setattr(sources, "linkedin_details", lambda jobs, tell: [j.update(description="long " * 100) for j in jobs])
+    got = sources.linkedin(PROFILE, AREA, False)
+    assert len(got) == 1 and len(pipeline.prepare(got, "boards")) == 1

@@ -1,0 +1,112 @@
+"""Talks to Claude through the Claude Code login on this computer."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+MODEL = os.environ.get("JOBFINDER_MODEL", "sonnet")
+
+
+class ClaudeError(Exception):
+    pass
+
+
+def find_exe():
+    # Claude Code updates itself now and then, and is gone for a few seconds while it does.
+    for wait in (0, 3, 5, 10, 15):
+        time.sleep(wait)
+        found = shutil.which("claude")
+        if not found:
+            continue
+        # The .cmd wrapper goes through cmd.exe, which mangles quotes. Use the real program.
+        real = Path(found).parent / "node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+        if real.exists():
+            return str(real)
+        if not real.parent.parent.exists():
+            return found  # installed some other way
+    raise ClaudeError("Claude Code is not installed.")
+
+
+def _workdir():
+    work = Path(tempfile.gettempdir()) / "job-finder-empty"
+    work.mkdir(exist_ok=True)
+    return work
+
+
+def usage():
+    """What is left of the Claude plan. This command is free: it never reaches the model."""
+    try:
+        p = subprocess.run([find_exe(), "-p", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+                            "--setting-sources", "", "--tools", ""], input="/usage", capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=40, cwd=_workdir(), env=_env(),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return parse_usage(json.loads(p.stdout).get("result") or "")
+    except (subprocess.SubprocessError, OSError, ValueError, AttributeError, ClaudeError):
+        return []
+
+
+def parse_usage(text):
+    out = []
+    for kind, name in (("session", "Right now"), ("week (all models)", "This week")):
+        m = re.search(rf"Current {re.escape(kind)}: (\d+)% used(.*)", text)
+        if m:
+            back = re.search(r"resets (.+?)(?: \(|$)", m.group(2))
+            out.append({"name": name, "left": max(0, 100 - int(m.group(1))), "resets": back and back.group(1)})
+    return out
+
+
+def _env():
+    # Drop outer-session settings, and any API key so the plan login is used.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
+    for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GIT_BASH_PATH"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
+
+
+def _run(prompt, system, schema, tools="", timeout=240, effort="low"):
+    cmd = [find_exe(), "-p", "--model", MODEL, "--effort", effort, "--output-format", "stream-json",
+           "--verbose", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
+           "--permission-mode", "dontAsk", "--tools", tools, "--system-prompt", system,
+           "--json-schema", json.dumps(schema)]
+    if tools:
+        cmd += ["--allowedTools", tools]
+    try:
+        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, cwd=_workdir(), env=_env(),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        raise ClaudeError("Claude Code is updating. Try again in a minute.")
+    except subprocess.TimeoutExpired:
+        raise ClaudeError("Claude took too long.")
+    result = None
+    for line in p.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            result = event
+    if not result or result.get("is_error") or result.get("structured_output") is None:
+        text = str((result or {}).get("result") or p.stderr or "no answer").strip()
+        low = text.lower()
+        if "limit" in low:
+            text = "Claude plan limit reached. Try again later."
+        elif "login" in low or "log in" in low or "authenticat" in low:
+            text = "Claude is signed out. Open a terminal, type claude, and sign in."
+        raise ClaudeError(text[:200])
+    return result["structured_output"], p.stdout
+
+
+def ask(prompt, system, schema, timeout=240, effort="low"):
+    """One answer, no tools: job text from the web can't make Claude do anything."""
+    return _run(prompt, system, schema, "", timeout, effort)[0]
+
+
+def ask_web(prompt, system, schema, timeout=300):
+    """Answer using web search only. Also returns the raw log, to check links are real."""
+    return _run(prompt, system, schema, "WebSearch", timeout)

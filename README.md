@@ -1,0 +1,14 @@
+# Job App That Doesn't Suck
+
+1. Install [Python](https://www.python.org/downloads/) [Google Chrome](https://www.google.com/chrome/) or Edge, and [Claude Code](https://claude.com/claude-code), and sign in to Claude Code.
+2. Open a terminal in this folder. Type `.\run` to start and `.\stop` to quit. Double-clicking `run.bat` and `stop.bat` works too.
+3. Add a resume (PDF or Word). Then open **Looking for** and check the job titles and locations.
+4. Click **Find jobs**. Later, **Check for new jobs** gets only what was posted since.
+5. Sort and filter the table. **Applied** adds a job to the applied list with notes. **Hide** removes it.
+
+- Resume, jobs and notes are saved in `data/` on this computer. Delete that folder to start over. Applied jobs stay forever; other jobs are removed after 45 days.
+- Resume text goes to Claude, without email or phone number.
+- LinkedIn and Indeed are read without an account. Their rules don't allow automated reading, and they may block it at times. Turn either off with its button.
+- Local businesses: Overture Maps Foundation (overturemaps.org). Place lookup © OpenStreetMap contributors. Town list: US Census Bureau.
+
+Tests: `.venv\Scripts\python -m pip install -r requirements-dev.txt`, then `.venv\Scripts\python -m pytest`
