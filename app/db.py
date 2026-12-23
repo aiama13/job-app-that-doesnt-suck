@@ -13,7 +13,7 @@ DATA = Path(os.environ.get("JOBFINDER_DATA") or Path(__file__).parent.parent / "
 _lock = threading.RLock()
 _conn = None
 
-JOB_FIELDS = ["title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
+JOB_FIELDS = ["early", "title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
               "description", "remote", "direct", "fit", "reason", "concern", "hidden_reason", "min_years",
               "work_style", "portfolio", "software", "matches", "checks"]
 COMPANY_FIELDS = ["domain", "name", "website", "type", "distance", "town", "area", "rank", "status",
@@ -44,7 +44,7 @@ def conn():
             have = {r["name"] for r in _conn.execute("PRAGMA table_info(jobs)")}
             for col, kind in (("min_years", "INTEGER"), ("work_style", "TEXT"),
                               ("portfolio", "INTEGER"), ("software", "TEXT"), ("matches", "TEXT"), ("checks", "TEXT"),
-                              ("applied_on", "TEXT"), ("notes", "TEXT")):  # older saved data
+                              ("applied_on", "TEXT"), ("notes", "TEXT"), ("early", "INTEGER")):  # older saved data
                 if col not in have:
                     _conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {kind}")
         return _conn

@@ -120,7 +120,8 @@ def linkedin_cards(page, far):
             out.append({"title": title.get_text(" ", strip=True), "company": firm.get_text(" ", strip=True),
                         "location": place.get_text(" ", strip=True) if place else "", "source": "LinkedIn", "direct": 0,
                         "url": f"https://www.linkedin.com/jobs/view/{num}", "remote": int(far), "far": far, "kind": None,
-                        "salary": "", "posted": (day.get("datetime") or "") if day else "", "description": ""})
+                        "salary": "", "posted": (day.get("datetime") or "") if day else "", "description": "",
+                        "early": int("early applicant" in c.get_text(" ").lower())})
     return out
 
 

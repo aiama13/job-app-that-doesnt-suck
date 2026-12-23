@@ -647,3 +647,12 @@ def test_title_only_jobs_are_sorted_but_never_scored(monkeypatch):
     pipeline.finish([dict(j) for j in jobs], "boards", PROFILE, [AREA], True)
     assert len(calls) == 1  # not asked again next time
     assert len(pipeline.prepare([{**jobs[0], "description": "long " * 100}], "boards")) == 1  # found on Indeed later: scored then
+
+
+def test_early_applicant_tag():
+    tagged = CARD.format(1).replace("<time", '<span class="job-posting-benefits__text"> Be an early applicant </span><time')
+    a, b = sources.linkedin_cards(tagged + CARD.format(2), False)
+    assert (a["early"], b["early"]) == (1, 0)
+    db.save_job(a)
+    db.save_job({**b, "title": "Other"})
+    assert {j["title"]: j["early"] for j in db.list_jobs()} == {"Designer 1": 1, "Other": 0}

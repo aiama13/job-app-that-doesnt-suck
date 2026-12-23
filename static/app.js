@@ -282,7 +282,7 @@ function row(j, cols) {
   };
   const cells = cols.map(([k, c]) => {
     const td = (...kids) => el('td', { className: 'c-' + k, 'data-name': c.name }, ...kids);
-    if (k === 'title') return td(isNew(j) && ['new', 'unread'].includes(statusOf(j)) && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
+    if (k === 'title') return td(el('div', { className: 'tags' }, isNew(j) && ['new', 'unread'].includes(statusOf(j)) && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), !!j.early && j.status === 'new' && el('span', { className: 'new early', title: 'LinkedIn said few people had applied when this was found' }, 'Early applicant')), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
       statusOf(j) !== 'unread' && el('button', { className: 'peek', ariaExpanded: String(isOpen), onclick: toggle }, isOpen ? 'Close' : 'See match'));
     if (k === 'tfit') return td(el('span', { className: 'key ' + (j.reason === 'Close' ? 'strong' : 'partial') }, c.show(j) || 'Not sorted'));
     if (k === 'act') return td(...actions(j));
