@@ -275,27 +275,26 @@ def _nearby(profile, places, radius, remote):
     stage("employers", text="Finding employers")
     areas = [geo.locate(p, radius) for p in places]
     each = max(10, PER_RUN // len(areas))
-    visits, taken = [], set()
+    visits, taken, starred = [], set(), db.get("starred", [])
     for area in areas:
         everyone, problems = nearby.local_employers(profile, area)
         if problems:
             state["notes"].append("Some employers may be missing. " + problems[0])
-        old = {c["domain"] for c in db.list_companies(area["key"])}
-        todo = [c for c in everyone if c["domain"] not in old | taken]
-        if not todo:  # everything visited: go round again
-            todo, old = [c for c in everyone if c["domain"] not in taken], set()
         if _stop.is_set():
             return []
-        if todo:
-            stage("employers", text="Picking the best employers")
-            for i, c in enumerate(nearby.choose(todo, profile, each)):
-                taken.add(c["domain"])
-                visits.append((area, len(old) + i, c))
+        stage("employers", text="Picking the best employers")
+        flags = nearby.flag(everyone, profile)
+        db.put("employers:" + area["key"], [{k: c.get(k) for k in ("domain", "name", "website", "type", "town", "distance", "ads")}
+                                            | {"why": flags.get(c["domain"])} for c in everyone])
+        visited = {c["domain"]: c for c in db.list_companies(area["key"])}
+        for c in nearby.plan([c for c in everyone if c["domain"] not in taken], flags, starred, visited, each):
+            taken.add(c["domain"])
+            visits.append((area, len(visits), c))
     if not visits:
         raise geo.GeoError("No employers found there. Try a bigger distance.")
     stage("employers", text="Visiting employers", total=len(visits))
     seen = 0
-    found = []
+    found, again = [], []
 
     def one(item):
         area, rank, c = item
@@ -308,6 +307,8 @@ def _nearby(profile, places, radius, remote):
         except Exception:  # odd websites break in odd ways
             traceback.print_exc()
             status, careers, js = "unreachable", None, []
+        if status == "unreachable":
+            again.append(item)
         db.save_company({**c, "area": area["key"], "rank": rank, "status": status, "careers_url": careers,
                          "jobs_found": len(js), "checked_at": time.time()})
         return js
@@ -322,6 +323,14 @@ def _nearby(profile, places, radius, remote):
                 _stop.set()
             seen += 1
             stage("employers", text="Visiting employers", done=seen, total=len(visits))
+    if again and not _stop.is_set():  # the connection can stall for a minute and take ten sites with it
+        stage("employers", text="Trying slow sites again", done=0, total=0)
+        with ThreadPoolExecutor(3) as ex:
+            try:
+                for js in ex.map(one, list(again)):
+                    found += js or []
+            except claude.ClaudeError as e:
+                error = str(e)
     if error:
         if not found:
             raise claude.ClaudeError(error)

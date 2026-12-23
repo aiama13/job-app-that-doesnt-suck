@@ -3,6 +3,8 @@ import json
 import os
 import tempfile
 
+import time
+
 import pytest
 
 os.environ["JOBFINDER_DATA"] = tempfile.mkdtemp()  # never touch her real data
@@ -15,6 +17,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DATA", tmp_path)
     monkeypatch.setattr(db, "_conn", None)
     monkeypatch.setattr(net.client, "get", lambda *a, **k: pytest.fail("a test used the real internet"))
+    monkeypatch.setattr(sources, "_ask", lambda *a, **k: pytest.fail("reached the real Indeed"))
     yield
     if db._conn:
         db._conn.close()
@@ -187,6 +190,7 @@ def test_one_employer_source_is_enough(monkeypatch):
     def busy(*a):
         raise geo.GeoError("busy")
     monkeypatch.setattr(nearby, "map_employers", busy)
+    monkeypatch.setattr(nearby, "hiring_employers", lambda p, a: [])
     monkeypatch.setattr(nearby, "web_employers", lambda p, a: [{"domain": "a.com", "distance": 1}])
     assert nearby.local_employers(PROFILE, AREA) == ([{"domain": "a.com", "distance": 1}], ["busy"])
 
@@ -656,3 +660,61 @@ def test_early_applicant_tag():
     db.save_job(a)
     db.save_job({**b, "title": "Other"})
     assert {j["title"]: j["early"] for j in db.list_jobs()} == {"Designer 1": 1, "Other": 0}
+
+
+def test_hiring_employers(monkeypatch):
+    rows = [job(company="Acme", site="https://careers.acme.com/x", url="https://jobs.lever.co/acme/1"), job(company="Acme", site="", url="https://i.com/2"),
+            job(company="Corner Shop", site="", url="https://indeed.com/3")]
+    monkeypatch.setattr(sources, "_scrape", lambda *a, **k: rows)
+    monkeypatch.setattr(geo, "in_area", lambda *a: True)
+    a, b = nearby.hiring_employers(PROFILE, AREA)
+    assert (a["domain"], a["ads"], a["link"]) == ("acme.com", 2, "https://jobs.lever.co/acme/1")
+    assert b["domain"] == "name:corner shop" and b["website"] == "https://indeed.com/3"
+
+
+def test_who_gets_visited():
+    now = time.time()
+    cs = [{"domain": d} for d in ("star.com", "new.com", "seen.com", "older.com", "blocked.com", "unflagged.com", "name:x")]
+    flags = {c["domain"]: "why" for c in cs[1:5]} | {"name:x": "why"}
+    visited = {"seen.com": {"status": "checked", "checked_at": now}, "older.com": {"status": "link_only", "checked_at": now - 99},
+               "blocked.com": {"status": "blocked", "checked_at": now}}
+    got = [c["domain"] for c in nearby.plan(cs, flags, ["star.com", "gone.com"], visited, 30)]
+    assert got == ["star.com", "new.com", "older.com", "seen.com"]
+
+
+def test_flags_are_asked_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr(claude, "ask", lambda *a, **k: calls.append(1) or {"picks": [{"n": 0, "why": "in-house design team"}, {"n": 9, "why": "x"}]})
+    cs = [{"domain": "a.com", "name": "A"}, {"domain": "b.com", "name": "B", "ads": 2, "sample": "Designer"}]
+    assert nearby.flag(cs, PROFILE) == nearby.flag(cs, PROFILE) == {"b.com": "in-house design team"} and len(calls) == 1
+
+
+def test_smartrecruiters_login_link_names_the_company():
+    assert ats.detect("https://jobs.smartrecruiters.com/my-applications/WestgateResorts?x=1") == ("smartrecruiters", "WestgateResorts")
+
+
+def test_well_known_names_are_not_crowded_out(monkeypatch):
+    asked = []
+    monkeypatch.setattr(claude, "ask", lambda text, *a, **k: asked.append(text) or {"picks": [{"n": 0, "why": "x"}]})
+    cs = [{"domain": f"h{i}.com", "name": f"H{i}", "ads": 1, "sample": "Cook"} for i in range(600)] + [{"domain": "zoo.org", "name": "City Zoo", "known": 1}]
+    nearby.flag(cs, PROFILE)
+    assert "City Zoo" in asked[0] and asked[0].count("hiring now") == 300
+
+
+def test_sites_that_did_not_load_are_tried_once_more(monkeypatch):
+    asked = []
+
+    def visit(c, *a):
+        asked.append(c["domain"])
+        if c["domain"] == "gone.com" or asked.count(c["domain"]) == 1 and c["domain"] == "slow.com":
+            return "unreachable", None, []
+        return "checked", None, [job()]
+    cs = [{"domain": d, "name": d, "website": "https://" + d} for d in ("ok.com", "slow.com", "gone.com")]
+    monkeypatch.setattr(nearby, "local_employers", lambda p, a: (cs, []))
+    monkeypatch.setattr(nearby, "flag", lambda c, p: {x["domain"]: "why" for x in c})
+    monkeypatch.setattr(nearby, "visit", visit)
+    monkeypatch.setattr(geo, "locate", lambda p, r: AREA)
+    pipeline._stop.clear()
+    assert len(pipeline._nearby(PROFILE, ["Newark, NJ"], 10, True)) == 2
+    assert sorted(asked) == ["gone.com", "gone.com", "ok.com", "slow.com", "slow.com"]
+    assert {c["domain"]: c["status"] for c in db.list_companies("k")} == {"ok.com": "checked", "slow.com": "checked", "gone.com": "unreachable"}

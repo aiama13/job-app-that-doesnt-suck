@@ -71,11 +71,34 @@ class Status(BaseModel):
 @app.get("/api/state")
 def get_state():
     s = settings()
-    areas = [db.get(f"area3:{p.lower()}:{s.radius}") for p in s.places]
     res = db.get("resume")
     return {"resume": res and {"name": res["name"], "at": res.get("at")}, "profile": db.get("profile"), "settings": s,
-            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in db.list_jobs()],
-            "companies": [c for a in areas if a for c in db.list_companies(a["key"])]}
+            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in db.list_jobs()]}
+
+
+@app.get("/api/employers")
+def employers():
+    """Everyone we know of in her areas, with what happened if we visited."""
+    s, out, starred = settings(), {}, set(db.get("starred", []))
+    for p in s.places:
+        area = db.get(f"area3:{p.lower()}:{s.radius}")
+        if not area:
+            continue
+        for c in db.get("employers:" + area["key"], []) + db.list_companies(area["key"]):
+            old = out.setdefault(c["domain"], {"star": c["domain"] in starred})
+            old.update({k: v for k, v in c.items() if v is not None})
+    return list(out.values())
+
+
+class Star(BaseModel):
+    domain: str = Field(max_length=200)
+    on: bool
+
+
+@app.put("/api/star")
+def star(s: Star):
+    db.put("starred", [d for d in db.get("starred", []) if d != s.domain] + ([s.domain] if s.on else []))
+    return {"ok": True}
 
 
 @app.get("/api/run")

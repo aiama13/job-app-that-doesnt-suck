@@ -4,7 +4,7 @@ const UNREAD = 'No job description';
 const VIEWS = { fresh: 'New', new: 'All jobs', applied: 'Applied', dismissed: 'Hidden', unread: 'LinkedIn: title only', filtered: 'Filtered out' };
 const STYLES = { on_site: 'On-site', hybrid: 'Hybrid', remote: 'Remote' };
 const KINDS = { full_time: 'Full-time', internship: 'Internship', part_time: 'Part-time', other: 'Other' };
-const PLACE = { blocked: 'Site blocks apps', unreachable: "Site didn't load", no_page: 'No careers page', link_only: 'Check their page' };
+const PLACE = { blocked: 'Blocked us, open it yourself', unreachable: "Site didn't load", no_page: 'No careers page', link_only: 'Check their page' };
 let data = null, open = new Set(), timer = null, toastTimer;
 
 function el(tag, props = {}, ...kids) {
@@ -39,6 +39,7 @@ const quiet = p => p.catch(() => {});
 async function load() {
   data = await (await call('GET', '/api/state')).json();
   draw();
+  if (!employersFor || employersFor !== employersKey()) quiet(loadEmployers());
   if (data.run.running && !timer) timer = setInterval(() => quiet(poll()), 1500);
 }
 let lastFound = '';
@@ -78,7 +79,7 @@ function draw() {
   drawSources();
   if (!ready) return;
   if (resumeShown !== data.resume.at) quiet(call('GET', '/api/resume.md').then(x => x.text()).then(t => { $('resume-text').textContent = t; resumeShown = data.resume.at; }));
-  drawRun(); drawCompanies(); drawFilters(); drawRows();
+  drawRun(); drawFilters(); drawRows();
 }
 let resumeShown = null, opened = false;
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
@@ -96,7 +97,7 @@ function drawSources() {
   $('sources').replaceChildren(...Object.entries(data.source_names).map(([k, name]) => {
     const on = s.sources.includes(k), n = data.jobs.filter(j => statusOf(j) === 'new' && feedOf(j) === k).length;
     const tip = { linkedin: 'Up to 100 jobs. About 4 minutes, because LinkedIn blocks faster reading.', indeed: 'About 2 minutes. Indeed may block it at times.',
-      employers: "Visits 30 local employers' own websites. About 6 minutes." }[k];
+      employers: "Visits 30 local employers' own websites, starred ones first. About 6 minutes." }[k];
     return el('button', { className: 'feed', role: 'switch', ariaChecked: String(on), title: tip, onclick: () => {
       s.sources = on ? s.sources.filter(x => x !== k) : [...s.sources, k];
       quiet(saveSettings()); draw(); $('sources').querySelector(`[data-k=${k}]`).focus();
@@ -121,15 +122,40 @@ function drawRun() {
   const notes = r.error ? [r.error] : r.notes;
   $('notes').hidden = !notes.length; $('notes').textContent = notes.join('\n');
 }
+// The list can be thousands long, so it is only fetched when it could have changed.
+const employersKey = () => JSON.stringify([data.settings.places, data.settings.radius, data.resume?.at, data.run.running]);
+let employersFor = '', employers = [], empTab = null, empAll = false;
+const EMP = {
+  look: ['Worth a look', c => !!c.why, 'May have jobs that fit'],
+  hiring: ['Hiring now', c => c.ads > 0, 'Has a recent job post on Indeed, any kind of job'],
+  star: ['Starred', c => c.star, 'Visited first in the next search'],
+  visited: ['Visited', c => !!c.status, 'The app checked their website'],
+  all: ['All', () => true, 'Every employer found in the area'],
+};
+const loadEmployers = async () => { employersFor = employersKey(); employers = await (await call('GET', '/api/employers')).json(); drawCompanies(); };
 function drawCompanies() {
-  const cs = [...data.companies].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-  $('companies').hidden = !cs.length;
-  $('companies').querySelector('summary').textContent = `${cs.length} employers visited`;
-  $('companies').querySelector('ul').replaceChildren(...cs.map(c => el('li', {},
-    el('a', { href: safe(c.careers_url || c.website), target: '_blank', rel: 'noopener noreferrer',
-      title: c.careers_url ? 'Open careers page' : 'Open website' }, c.name),
-    el('span', {}, `${c.jobs_found ? c.jobs_found + (c.jobs_found === 1 ? ' job' : ' jobs') : PLACE[c.status] || 'No local jobs'} · ${c.town || c.distance + ' mi'}`))));
+  const n = k => employers.filter(EMP[k][1]).length, box = $('companies');
+  box.hidden = !employers.length;
+  if (!empTab) empTab = n('look') ? 'look' : 'all';
+  box.querySelector('summary .chips').replaceChildren(...['look', 'all'].filter(n).map(k => el('span', { className: 'chip' }, `${n(k).toLocaleString()} ${k === 'all' ? 'in total' : 'worth a look'}`)));
+  $('emp-tabs').replaceChildren(...Object.entries(EMP).map(([k, [name, , tip]]) => el('button', { className: 'chip tab', title: tip, ariaPressed: String(k === empTab), onclick: () => { empTab = k; empAll = false; drawCompanies(); } }, name, el('b', {}, n(k).toLocaleString()))));
+  const find = $('emp-find').value.trim().toLowerCase();
+  const cs = employers.filter(c => EMP[empTab][1](c) && `${c.name} ${c.type || ''} ${c.town || ''}`.toLowerCase().includes(find))
+    .sort((a, b) => b.star - a.star || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  const said = c => c.jobs_found ? c.jobs_found + (c.jobs_found === 1 ? ' job found' : ' jobs found') : c.status ? PLACE[c.status] || 'No local jobs' : '';
+  box.querySelector('ul').replaceChildren(...(empAll ? cs : cs.slice(0, 100)).map(c => {
+    const listed = c.domain.startsWith('name:');
+    return el('li', {},
+      listed ? el('i', {}) : el('button', { className: 'star', ariaPressed: String(c.star), ariaLabel: 'Star ' + c.name, title: c.star ? 'Starred: visited first in the next search' : 'Star to visit first in the next search',
+        onclick: () => quiet(call('PUT', '/api/star', { domain: c.domain, on: !c.star }).then(() => { c.star = !c.star; drawCompanies(); })) }, c.star ? '★' : '☆'),
+      el('div', {}, el('a', { href: safe(c.careers_url || c.website), target: '_blank', rel: 'noopener noreferrer',
+        title: c.careers_url ? 'Open careers page' : listed ? 'Open one of their job posts' : 'Open website' }, c.name), c.why && el('small', { title: 'Why it may fit' }, c.why)),
+      c.ads > 0 && el('span', { className: 'key strong', title: 'Recent job posts on Indeed, any kind of job' }, 'Hiring'),
+      el('span', {}, [said(c), c.town || (c.distance != null ? c.distance + ' mi' : '')].filter(Boolean).join(' · ')));
+  }), ...(!empAll && cs.length > 100 ? [el('li', {}, el('button', { className: 'plain', onclick: () => { empAll = true; drawCompanies(); } }, `Show all ${cs.length.toLocaleString()}`))] : []),
+    ...(cs.length ? [] : [el('li', {}, 'Nothing here yet')]));
 }
+$('emp-find').addEventListener('input', () => { empAll = false; drawCompanies(); });
 const safe = u => /^https?:\/\//i.test(u || '') ? u : '#';
 const feedOf = j => j.origin === 'nearby' ? 'employers' : { Indeed: 'indeed', LinkedIn: 'linkedin' }[j.source] || 'employers';
 // Feeds turned off are hidden, except jobs she already applied to.

@@ -117,7 +117,7 @@ def tidy():
                            "AND description IS NOT NULL AND first_seen<?", ago(45)).rowcount
             n += c.execute("DELETE FROM companies WHERE checked_at<?", ago(90)).rowcount
             n += c.execute("DELETE FROM kv WHERE at<? AND (key LIKE 'types:%' OR key LIKE 'picks:%' OR key LIKE 'webemp:%' "
-                           "OR key LIKE 'area%' OR key LIKE 'page:%')", ago(30)).rowcount
+                           "OR key LIKE 'area%' OR key LIKE 'page:%' OR key LIKE 'flags:%')", ago(30)).rowcount
         if n:
             conn().execute("VACUUM")
     return n
@@ -206,6 +206,7 @@ def clear_new_jobs():
     with _lock, conn() as c:
         c.execute("DELETE FROM jobs WHERE status='new'")
         c.execute("DELETE FROM companies")
+        c.execute("DELETE FROM kv WHERE key LIKE 'employers:%'")
 
 
 def save_company(co):

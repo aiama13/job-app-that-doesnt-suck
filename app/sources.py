@@ -42,6 +42,7 @@ def _rows(df, site, far):
                     "location": _clean(r.get("location")).replace(", USA", "").replace(", US", ""),
                     "url": url, "source": SOURCES[site], "direct": int(direct.startswith("http")),
                     "remote": int(far or r.get("is_remote") is True), "far": far,
+                    "site": _clean(r.get("company_url_direct")),
                     "kind": ats._kind(_clean(r.get("job_type"))) if _clean(r.get("job_type")) else None,
                     "salary": pay, "posted": _clean(r.get("date_posted"))[:10],
                     "description": _clean(r.get("description"))[:12000]})
@@ -77,6 +78,20 @@ def _run_all(calls):
     if errors and not out:
         raise net.FetchError(errors[0])
     return out
+
+
+def hiring(area):
+    """Every employer with a recent Indeed post in the area, whatever the job. Used to pick whose sites to visit."""
+    out = {}
+    for j in _scrape("indeed", "", area, False, INDEED_MAX, hours_old=MAX_AGE * 24):
+        if not j["company"] or geo.in_area(j["location"], area) is False:
+            continue
+        e = out.setdefault(j["company"].lower(), {"name": j["company"][:80], "website": j.get("site") or "", "town": j["location"].split(",")[0][:40],
+                                                  "type": "", "ads": 0, "sample": j["title"][:50], "post": j["url"], "link": None})
+        e["ads"] += 1
+        e["website"] = e["website"] or j.get("site") or ""
+        e["link"] = e["link"] or (j["url"] if ats.detect(j["url"]) else None)
+    return list(out.values())
 
 
 def says_remote(j):

@@ -14,7 +14,7 @@ PATTERNS = [
     ("greenhouse", r"boards-api\.greenhouse\.io/v1/boards/([\w-]+)"),
     ("lever", r"jobs\.lever\.co/([\w.-]+)"),
     ("ashby", r"jobs\.ashbyhq\.com/([\w.%-]+)"),
-    ("smartrecruiters", r"(?:careers|jobs)\.smartrecruiters\.com/(?!oneclick)([\w-]+)"),
+    ("smartrecruiters", r"(?:careers|jobs)\.smartrecruiters\.com/(?:my-applications/)?(?!oneclick|my-applications)([\w-]+)"),
     ("workable", r"apply\.workable\.com/(?!api|j/)([\w-]+)"),
     ("workday", r"([\w-]+\.wd\d+\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?[\w-]+)"),
 ]
