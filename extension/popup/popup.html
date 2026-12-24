@@ -1,0 +1,204 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Counterform</title>
+
+<style>
+    :root {
+        --bg: #ffffff;
+        --text: #0f172a;
+        --muted: #64748b;
+        --border: #e2e8f0;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+    }
+
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #161b22;
+            --text: #e6edf3;
+            --muted: #8b949e;
+            --border: #30363d;
+        }
+    }
+
+    body {
+        width: 280px;
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding-bottom: 14px;
+        margin-bottom: 14px;
+        border-bottom: 1px solid var(--border);
+    }
+
+    .mark {
+        display: grid;
+        place-items: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        font-weight: 700;
+    }
+
+    h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+    }
+
+    .tagline {
+        margin: 0;
+        color: var(--muted);
+        font-size: 12px;
+    }
+
+    #start {
+        width: 100%;
+        padding: 10px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s;
+    }
+
+    #start:hover {
+        background: var(--accent-hover);
+    }
+
+    #start:disabled {
+        opacity: 0.6;
+        cursor: default;
+    }
+
+    #status {
+        min-height: 18px;
+        margin: 10px 0 0;
+        color: var(--muted);
+        text-align: center;
+    }
+
+    h2 {
+        margin: 16px 0 8px;
+        padding-top: 14px;
+        border-top: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+    }
+
+    #files {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    #files:empty::after {
+        content: "No files yet";
+        color: var(--muted);
+    }
+
+    #files li {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 0;
+    }
+
+    #files small {
+        display: block;
+        color: var(--muted);
+    }
+
+    .remove {
+        border: 0;
+        background: none;
+        color: var(--muted);
+        font: inherit;
+        cursor: pointer;
+    }
+
+    .remove:hover {
+        color: #ef4444;
+    }
+
+    #add-file {
+        display: grid;
+        gap: 6px;
+        margin-top: 10px;
+    }
+
+    #add-file input {
+        font: inherit;
+        color: var(--text);
+    }
+
+    #add-file input[type=text] {
+        padding: 7px 9px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: transparent;
+    }
+
+    #add-file ::file-selector-button {
+        margin-right: 8px;
+        padding: 5px 10px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        cursor: pointer;
+    }
+
+    #add-file button {
+        padding: 7px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        cursor: pointer;
+    }
+
+    #add-file button:hover {
+        border-color: var(--accent);
+    }
+</style>
+
+<header>
+    <div class="mark">C</div>
+    <div>
+        <h1>Counterform</h1>
+        <p class="tagline">Fill forms with a click</p>
+    </div>
+</header>
+
+<button id="start">Start on this page</button>
+<p id="status"></p>
+
+<h2>Files to attach</h2>
+<ul id="files"></ul>
+
+<form id="add-file">
+    <input type="text" name="name" placeholder="Name, e.g. Cover letter" required>
+    <input type="file" name="file" required>
+    <button>Add file</button>
+</form>
+
+<script type="module" src="popup.js"></script>

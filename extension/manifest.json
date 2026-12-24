@@ -1,0 +1,40 @@
+{
+    "manifest_version": 3,
+    "name": "Counterform",
+    "version": "0.2.0",
+    "description": "Fills job applications with a click. Original plugin by njordi, adapted for Job App That Doesn't Suck.",
+    "permissions": [
+        "scripting",
+        "storage",
+        "unlimitedStorage"
+    ],
+    "host_permissions": [
+        "<all_urls>"
+    ],
+    "background": {
+        "service_worker": "background.js",
+        "type": "module"
+    },
+    "content_scripts": [
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "all_frames": true,
+            "js": [
+                "content.js",
+                "suggestionCard.js",
+                "clickToFill.js",
+                "jobCard.js"
+            ],
+            "exclude_matches": [
+                "http://127.0.0.1:8321/*",
+                "http://localhost:8321/*"
+            ]
+        }
+    ],
+    "action": {
+        "default_popup": "popup/popup.html"
+    },
+    "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2kAqwZMK5A5o4mPTMXqIwudDh8OoOWvvdjTUheD/zxQKHVayCt7r/2sqtJRS3jrEtquWqL45iZNkpsfSLg+K1RWwx2k635zhvBoEM/pAoGpbuXjt+8UtRpfLeM+yVThutEYcIA+hoP84GoLy+QzerIhGx5VJYVXJk4yM6hUSt7Th0Fx1IZuPRn8s/QNe1H9SbUSltnq9hohaFynsD4tkBXexkuCxxl5BoU29h/FrB/vYPdyEksum4R01Otxzce8eyCrqZTNJoJaakd5wusmGF8Bem1WenDPqpJpkYfEARfDW2yyDCU1Ve6j7xyoyjC/HmARhEuODhGgqrOzWp2JWWwIDAQAB"
+}

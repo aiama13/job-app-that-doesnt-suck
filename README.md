@@ -6,6 +6,13 @@
 4. Click **Find jobs**. Later, **Check for new jobs** gets only what was posted since.
 5. Sort and filter the table. **Applied** adds a job to the applied list with notes. **Hide** removes it.
 
+**Form filler (Edge or Chrome)**
+
+Original plugin by njordi.
+
+1. In the app, open **Browser add-on** and follow the three steps. Then fill in **Application details**.
+2. Open a job application with the app running and press **Start filling**. Click a box to fill it. You press Submit yourself.
+
 - Resume, jobs and notes are saved in `data/` on this computer. Delete that folder to start over. Applied jobs stay forever; other jobs are removed after 45 days.
 - Resume text goes to Claude, without email or phone number.
 - LinkedIn jobs are collected in the background, a few pages at a time, while the app is running. Leave it running to build a bigger list.
