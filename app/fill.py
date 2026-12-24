@@ -1,5 +1,7 @@
 """Answers application forms for the browser add-on. Contact details stay on this computer: Claude only says which one belongs where."""
-from . import claude, db
+import re
+
+from . import claude, db, geo
 from .resume import strip_contact
 
 ADDON = "chrome-extension://lifbfdokbbgolpcipkdeamdgmodcaabd"  # fixed by the key in extension/manifest.json
@@ -36,7 +38,72 @@ def _resume():
     return strip_contact((db.get("resume") or {}).get("markdown") or "")[:12000]
 
 
+# Without Claude: what a box is for, by its label. First match wins.
+OTHERS = re.compile(r"referen|referr|referred|emergency|employer|company|school|university|college|manager|supervisor|spouse|parent|recruiter|birth|gender|race|ethnic|"
+                    r"veteran|disab|password|salary|country code|extension|signature", re.I)
+RULES = [(re.compile(p, re.I), k) for p, k in (
+    (r"sponsor", "requires_sponsorship"), (r"(authori[sz]ed|legally|eligible|right) .{0,30}work", "authorized_to_work"),
+    (r"preferred (first )?name|nickname", "preferred_name"), (r"first ?name|given name", "first_name"), (r"last ?name|surname|family name", "last_name"),
+    (r"^((your|full|legal|full legal) )*name$", "full"), (r"e-?mail", "email"), (r"phone|mobile|cell", "phone_number"), (r"linked ?in", "linkedin_url"),
+    (r"git ?hub", "github_url"), (r"portfolio|website|personal site", "portfolio_url"), (r"address (line )?2|apartment|\bapt\b|\bsuite\b|\bunit\b", "address_line_2"),
+    (r"zip|postal", "postal_code"), (r"^(current )?city", "city"), (r"^(state|province)|state/province", "state"), (r"^country", "country"),
+    (r"(street|home|mailing) address|^address( line)?( 1)?$", "address"), (r"current (job )?(title|position|role)", "current_job_title"))]
+OPEN = re.compile(r"\?\s*\**$|^(why|describe|tell us|explain|what|how)\b", re.I)
+
+
+def _option(value, options):
+    """The choice in a dropdown that means this value."""
+    names = {value.strip().lower()}
+    for code, name in geo.STATES.items():
+        if names & {code.lower(), name.lower()}:
+            names |= {code.lower(), name.lower()}
+    if names & {"us", "usa", "united states", "united states of america", "u.s."}:
+        names |= {"us", "usa", "united states", "united states of america", "u.s."}
+    for o in options:
+        if {o["text"].strip().lower(), o["value"].strip().lower()} & names:
+            return o["value"]
+    if names & {"yes", "no"}:  # "Yes, I am authorized"
+        hits = [o["value"] for o in options if re.split(r"\W", o["text"].strip().lower())[0] in names]
+        return hits[0] if len(hits) == 1 else None
+
+
+def basic_answers(fields, files):
+    """Fills only what the label makes plain. Anything else is left for her."""
+    mine, out = details(), {}
+    mine["full"] = " ".join(x for x in (mine.get("first_name"), mine.get("last_name")) if x)
+    for f in fields:
+        label = re.sub(r"\s+", " ", re.sub(r"[_*:]|\((required|optional)\)|\brequired\b", " ", f.get("label") or f.get("name") or "", flags=re.I)).strip()
+        if f.get("value") or not label:
+            continue
+        if f["kind"] == "file":
+            want = r"cover" if re.search("cover", label, re.I) else r"resume|\bcv\b" if re.search(r"resume|résumé|\bcv\b", label, re.I) else None
+            name = next((n for n in files if want and re.search(want, n, re.I)), None)
+            if name:
+                out[f["id"]] = name
+            continue
+        if f["kind"] not in ("text", "select"):
+            continue
+        key = next((k for p, k in RULES if p.search(label)), None)
+        yesno = key in ("requires_sponsorship", "authorized_to_work")
+        if yesno and re.search(r"sponsor", label, re.I) and re.search(r"without", label, re.I):
+            key = None  # "work without sponsorship" turns the answer around
+        if key and (yesno or (len(label) <= 60 and not OTHERS.search(label))):
+            value = mine.get(key) and (_option(mine[key], f.get("options") or []) if f["kind"] == "select" else mine[key])
+            if value:
+                out[f["id"]] = value
+        elif f["kind"] == "text" and OPEN.search(label) and not OTHERS.search(label):
+            out[f["id"]] = None
+    return out
+
+
 def answers(fields, files):
+    try:
+        return _ask(fields, files)
+    except claude.ClaudeError:
+        return basic_answers(fields, files)
+
+
+def _ask(fields, files):
     mine, asked = details(), {}
     lines = []
     for f in fields:

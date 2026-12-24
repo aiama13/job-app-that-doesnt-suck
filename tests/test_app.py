@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import tempfile
 
 import time
@@ -18,6 +19,11 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_conn", None)
     monkeypatch.setattr(net.client, "get", lambda *a, **k: pytest.fail("a test used the real internet"))
     monkeypatch.setattr(net.client, "head", lambda *a, **k: pytest.fail("a test used the real internet"))
+    claude.retry()
+
+    def no_map(*a, **k):
+        raise geo.GeoError("no map in tests")
+    monkeypatch.setattr(geo, "_nominatim", no_map)
     monkeypatch.setattr(joblist, "LIST", "no-list")
     monkeypatch.setattr(sources, "_ask", lambda *a, **k: pytest.fail("reached the real Indeed"))
     yield
@@ -99,8 +105,8 @@ def test_score_reports_failure(monkeypatch):
     def boom(*a, **k):
         raise claude.ClaudeError("limit")
     monkeypatch.setattr(claude, "ask", boom)
-    assert match.score([job()], PROFILE) == (0, "limit")
-    assert db.list_jobs() == []
+    assert match.score([job()], PROFILE) == (1, "limit")  # scored with points instead
+    assert db.list_jobs()[0]["fit"] > 0
 
 
 def test_prepare_drops_bad_links():
@@ -357,7 +363,7 @@ def test_no_description_is_never_a_match(monkeypatch):
 
 def test_several_places():
     denver = {**AREA, "label": "Denver, CO", "states": ["CO"], "towns": {"Denver": 0}}
-    got = sources.local_only([job(location="Denver, CO"), job(), job(location="Austin, TX"), job(location="")], [AREA, denver], False)
+    got = sources.local_only([job(location="Denver, CO"), job(), job(location="Austin, TX"), job(location="", origin="nearby")], [AREA, denver], False)
     assert [j["location"] for j in got] == ["Denver, CO", "Newark, NJ", ""]
 
 
@@ -807,7 +813,7 @@ def test_job_list_search(monkeypatch, tmp_path):
     geo.stop.clear()
     p = {**PROFILE, "titles": ["data scientist"]}
     got = {j["company"]: j for j in sources.sites(p, [AREA], True)}
-    assert sorted(got) == ["Acme", "No Date", "No Map", "Turing"]
+    assert sorted(got) == ["Acme", "No Date", "No Map", "Turing", "Wrong"] and list(got)[-1] == "Wrong"  # closest titles first
     assert (got["No Date"]["posted"], got["No Date"]["seen"]) == ("", day(0)[:10]) and got["Acme"]["posted"] == day(1)[:10] and not got["Acme"]["seen"]
     assert (got["Acme"]["description"], got["Acme"]["salary"], got["Acme"]["kind"], got["Acme"]["far"]) == ("Use Python", "$90,000 - $120,000 / year", "full_time", False)
     long = "Use Python every day. " * 20
@@ -825,6 +831,8 @@ def test_job_list_search(monkeypatch, tmp_path):
     monkeypatch.setattr(joblist, "LIST", path)
     monkeypatch.setattr(joblist, "version", lambda: None)
     db.save_job(got["Acme"])
+    assert sorted(j["company"] for j in sources.sites(p, [AREA], False)) == ["No Date", "No Map", "Wrong"]
+    monkeypatch.setattr(joblist, "MOST", 2)
     assert sorted(j["company"] for j in sources.sites(p, [AREA], False)) == ["No Date", "No Map"]
 
 
@@ -964,3 +972,190 @@ def test_addon_gets_the_resume_file(monkeypatch):
 def test_desktop_icon(tmp_path):
     desktop.add(tmp_path)
     assert (tmp_path / "Job App.lnk").stat().st_size > 100
+
+
+def test_closest_titles():
+    want = ["Data Scientist", "Systems Engineer", "Software Developer"]
+    near = [match.closeness(t, want) for t in ("Data Scientist II", "Senior Software Engineer, Payments", "Data Analyst", "Civil Engineer", "Nurse")]
+    assert near == sorted(near, reverse=True) and near[0] == 1 and near[-1] == 0
+    test = joblist.title_test(want)
+    assert [bool(re.search(test, t)) for t in ("system engineer", "data analyst", "civil engineer", "database admin")] == [True, True, False, False]
+    assert re.search(joblist.title_test(["Engineer"]), "software developer") and joblist.title_test(["!!"]) is None
+
+
+def test_scoring_without_ai(monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("asked Claude")
+    monkeypatch.setattr(claude, "ask", never)
+    monkeypatch.setattr(claude, "ask_web", never)
+    monkeypatch.setattr(match, "CAP", 1)
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+    geo.stop.clear()
+    p = {**PROFILE, "titles": ["Designer"], "skills": ["Canva", "Excel"], "keywords": [], "ai": False}
+    pad = " We make good things for people every day." * 8
+    pipeline.finish([job(title="Designer", url="https://x.com/a", description="Use Canva and Excel." + pad),
+                     job(title="Designer", company="B", url="https://x.com/b", description="Draw." + pad),
+                     job(title="Designer", company="C", url="https://x.com/c", description="3+ years of design experience." + pad),
+                     job(title="Designer", company="D", url="https://x.com/d", description="A hybrid role." + pad, far=True, remote=1)], "boards", p, [AREA], True)
+    got = {j["url"][-1]: j for j in db.list_jobs()}
+    assert got["a"]["fit"] > got["b"]["fit"] and "2 of your skills" in got["a"]["reason"] and not got["b"]["hidden_reason"]  # no limit
+    assert (got["c"]["hidden_reason"], got["d"]["hidden_reason"]) == ("Wants 3+ years", "Not really remote")
+    li = [job(title=t) for t in ("Designer", "Nurse")]
+    assert match.sort_titles(li, p, False) is None and [j["reason"] for j in li] == ["Close", "No"]
+
+
+def test_ai_scoring_switch():
+    from fastapi.testclient import TestClient
+    from app.main import app, Settings
+    assert Settings().ai is True
+    db.save_job(job(description="d" * 400))
+    db.put("settings", {**Settings().model_dump(), "ai": False})
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+    assert c.post(f"/api/jobs/{db.list_jobs()[0]['id']}/check").status_code == 400
+
+
+@pytest.fixture
+def no_claude(monkeypatch):
+    calls = []
+
+    def gone(*a, **k):
+        calls.append(1)
+        raise claude.ClaudeError("Claude plan limit reached. Try again later.", gone=True)
+    monkeypatch.setattr(claude, "_run", gone)
+    return calls
+
+
+def test_out_of_claude_asks_once_then_uses_backups(no_claude):
+    for _ in range(3):
+        with pytest.raises(claude.ClaudeError):
+            claude.ask("a", "b", {})
+    assert len(no_claude) == 1 and claude.is_gone()
+    claude.retry()
+    assert not claude.is_gone()
+
+
+def test_search_finishes_without_claude(monkeypatch, no_claude):
+    monkeypatch.setattr(match, "CAP", 2)
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    monkeypatch.setattr(nearby, "local_employers", lambda p, a: ([{"domain": "a.com", "name": "A", "website": "https://a.com", "ads": 2, "sample": "Marketing Assistant"}], []))
+    visited = []
+    monkeypatch.setattr(nearby, "visit", lambda c, *a: visited.append(c["domain"]) or ("checked", None, []))
+    many = [job(company=f"C{i}", url=f"https://x.com/{i}", description="Use Canva. " + "We make good things. " * 20) for i in range(5)]
+    monkeypatch.setattr(sources, "indeed", lambda *a: many)
+    geo.stop.clear()
+    pipeline.state.update(notes=[], stages=[], error=None)
+    pipeline.search({**PROFILE, "ai": True}, ["x"], 10, False, ["indeed", "employers"])
+    assert [j["fit"] > 0 and not j["hidden_reason"] for j in db.list_jobs()] == [True] * 5  # the ones past the limit too
+    assert visited == ["a.com"] and not pipeline.state["error"] and not geo.stop.is_set()
+    assert "failed" not in [s["status"] for s in pipeline.state["stages"]]
+    assert len([n for n in pipeline.state["notes"] if "simple points" in n]) == 1
+
+
+def test_local_employers_without_claude(monkeypatch, no_claude):
+    monkeypatch.setattr(geo, "business_types", lambda a: [("bar", 9), ("hospital", 2)])
+    monkeypatch.setattr(geo, "employers", lambda a, types: types)
+    assert nearby.map_employers(PROFILE, AREA) == ["hospital"]
+    ls = [("Marketing Assistant", "https://a.org/1"), ("Our marketing story and values", "https://a.org/2"), ("Registered Nurse", "https://a.org/3")]
+    got = nearby.read_page({"name": "A"}, "https://a.org", "Open jobs: Marketing Assistant, Registered Nurse. " * 4, ls, PROFILE)
+    assert [(j["title"], j["url"]) for j in got] == [("Marketing Assistant", "https://a.org/1")]
+
+
+def test_resume_without_claude(no_claude):
+    md = """# Sam Lee
+Reno, NV | sam@example.com
+
+## Experience
+**Marketing Coordinator** | Acme, Reno, NV
+- Ran a campaign with Excel
+Senior Graphic Designer, Blue Co
+
+## Technical Skills
+Programs: Canva, Adobe Photoshop, Google Ads
+- Email marketing
+
+## Education
+BA, State University"""
+    p = resume.build_profile(md)
+    assert p["titles"] == ["Marketing Coordinator", "Graphic Designer"] and p["location"] == "Reno, NV"
+    assert p["skills"][:4] == ["Canva", "Adobe Photoshop", "Google Ads", "Email marketing"] and "Excel" in p["skills"]
+    assert "sam@" not in str(p)
+
+
+def test_forms_without_claude(no_claude):
+    db.put("details", {"first_name": "Sam", "last_name": "Lee", "email": "me@example.com", "phone_number": "555", "state": "NV", "country": "USA", "authorized_to_work": "Yes", "requires_sponsorship": "No"})
+    yes = [{"value": "1", "text": "Yes"}, {"value": "2", "text": "No"}]
+    rows = [("First Name *", "text", None, "Sam"), ("Full name", "text", None, "Sam Lee"), ("email_address", "text", None, "me@example.com"),
+            ("Emergency contact phone", "text", None, 0), ("State", "select", [{"value": "n", "text": "Nevada"}], "n"), ("Country", "select", [{"value": "us", "text": "United States"}], "us"),
+            ("Are you legally authorized to work in the United States?", "select", yes, "1"), ("Will you require sponsorship?", "select", yes, "2"),
+            ("Can you work without sponsorship?", "select", yes, 0), ("Why do you want this job?", "text", None, None), ("Resume/CV", "file", None, "Resume"),
+            ("Cover letter", "file", None, 0), ("Desired salary", "text", None, 0), ("Company name", "text", None, 0), ("Gender", "select", yes, 0)]
+    got = fill.answers([{"id": str(i), "kind": k, "label": n, "options": o} for i, (n, k, o, _) in enumerate(rows)], ["Resume"])
+    assert got == {str(i): w for i, (*_, w) in enumerate(rows) if w != 0}
+
+
+@pytest.mark.parametrize("j, remote, want", [
+    (dict(location="Newark, NJ"), True, None), (dict(location="Austin, TX"), True, "Outside your area"), (dict(location=""), True, "Location not listed"), (dict(location="NJ"), True, "Location not listed"),
+    (dict(location="", origin="nearby"), True, None), (dict(location="2 Locations", detail="u"), True, None), (dict(location="2 Locations"), True, "Location not listed"),
+    (dict(location="TX"), True, "Outside your area"), (dict(location="Plano, TX", remote=1), True, None), (dict(location="Plano, TX", remote=1), False, "Remote is off"),
+    (dict(location="Remote", remote=1), True, None), (dict(location="San Juan, PR", remote=1), True, "Remote, but not where you are"),
+    (dict(location="", title="Data Engineer - Mexico", remote=1), True, "Remote, but not where you are"), (dict(location="NM", title="Engineer, New Mexico", remote=1), True, None),
+    (dict(location="TX", remote=1, only_in="OK,TX"), True, "Remote, but only in OK, TX"), (dict(location="TX", remote=1, only_in="NJ,TX"), True, None),
+    (dict(location="Newark", lat=37.5, lon=-122.0), True, "Outside your area"), (dict(location="Somewhere", lat=40.7, lon=-74.1), True, None)])
+def test_location_rule(j, remote, want):
+    assert sources.off_limits(job(**j), [AREA], remote) == want
+
+
+@pytest.mark.parametrize("text, want", [
+    ("Candidates must reside in Texas or Oklahoma.", "OK,TX"), ("You must be located in the United States.", ""), ("Must live within 50 miles of Austin, TX", ""),
+    ("We are based in Austin, TX.", ""), ("Employees are required to live in one of these states: FL, GA", "FL,GA"), ("", "")])
+def test_states_a_remote_job_allows(text, want):
+    assert geo.only_in(text) == want
+
+
+def test_every_source_is_checked_for_distance(monkeypatch):
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    text = "Use Canva. " + "We make good things. " * 20
+    monkeypatch.setattr(sources, "indeed", lambda *a: [job(url="https://x.com/near", description=text), job(url="https://x.com/tx", company="T", location="Austin, TX", description=text),
+        job(url="https://x.com/ok", company="O", location="Tulsa, OK", remote=1, far=True, description="Remote. You must reside in Oklahoma. " + text)])
+    geo.stop.clear()
+    pipeline.state.update(notes=[], stages=[])
+    pipeline.search({**PROFILE, "ai": False}, ["x"], 10, True, ["indeed"])
+    assert [j["url"] for j in db.list_jobs()] == ["https://x.com/near"]
+
+
+def test_changing_the_place_hides_and_returns_jobs():
+    from fastapi.testclient import TestClient
+    from app.main import app, Settings
+    here = {**AREA, "states": ["TX"], "towns": {"Austin": 0}, "lat": 30.3, "lon": -97.7}
+    db.put("area3:newark:10", AREA)
+    db.put("area3:austin:10", here)
+    db.save_job(job())
+    db.save_job(job(company="R", url="https://x.com/2", location="Reno, NV", remote=1))
+    db.save_job(job(company="Mine", url="https://x.com/3"))
+    db.set_status(next(j["id"] for j in db.list_jobs() if j["company"] == "Mine"), "applied")
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+
+    def off(**s):
+        assert c.put("/api/settings", json={**Settings().model_dump(), **s}).status_code == 200
+        return {j["company"]: j["off"] for j in c.get("/api/state").json()["jobs"]}
+    assert off(places=["Newark"]) == {"Acme Inc": None, "R": None, "Mine": None}
+    assert off(places=["Austin"], remote=False) == {"Acme Inc": "Outside your area", "R": "Remote is off", "Mine": None}
+    assert off(places=["Newark"]) == {"Acme Inc": None, "R": None, "Mine": None}
+
+
+def test_jobs_with_no_clear_place(monkeypatch):
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+
+    def look_up(jobs):  # the posting itself names the towns
+        for j in jobs:
+            if j.pop("detail", None):
+                j["location"] = {"A": "Newark, NJ; Austin, TX", "B": "Austin, TX", "C": "2 Locations"}[j["company"]]
+    monkeypatch.setattr(ats, "fill_details", look_up)
+    text = "Use Canva. " + "We make good things. " * 20
+    js = [job(company=c, url=f"https://x.com/{c}", location="2 Locations", description=text, detail="u") for c in "ABC"]
+    js += [job(company="D", url="https://x.com/D", location="", description=text), *nearby.local_jobs([job(company="E", url="https://x.com/E", location="", description=text)], [AREA], True)]
+    geo.stop.clear()
+    pipeline.finish(js, "boards", {**PROFILE, "ai": False}, [AREA], True)
+    assert {j["company"]: j["hidden_reason"] for j in db.list_jobs()} == {"A": None, "C": "Location not listed", "D": "Location not listed", "E": None}

@@ -4,7 +4,7 @@ import re
 import unicodedata
 from collections import Counter
 
-from .claude import ask
+from .claude import ClaudeError, ask
 
 MAX_BYTES = 10 * 1024 * 1024
 
@@ -72,7 +72,70 @@ PROFILE = {
 }
 
 
+HEAD = re.compile(r"skill|tool|software|technolog|certif|proficien|competenc", re.I)
+JOB = re.compile(r"\b(engineer|scientist|analyst|manager|specialist|coordinator|assistant|associate|technician|designer|consultant|administrator|developer|programmer|"
+                 r"representative|architect|officer|nurse|teacher|tutor|writer|editor|accountant|planner|buyer|producer|photographer|cashier|server|driver|operator|"
+                 r"supervisor|instructor|counselor|therapist|paralegal|receptionist|clerk|artist|marketer|strategist|researcher|recruiter|bookkeeper)s?( i{1,3}| iv)?$", re.I)
+
+
+# Looked for anywhere in a resume when Claude can't read it. Programs first, then skills by field.
+KNOWN = """Photoshop,Illustrator,InDesign,Figma,Canva,After Effects,Premiere,Lightroom,Sketch,Mailchimp,HubSpot,Salesforce,WordPress,Shopify,Hootsuite,Squarespace,
+Google Analytics,Google Ads,Excel,PowerPoint,Microsoft Office,Google Workspace,Tableau,Power BI,QuickBooks,SAP,Oracle,Workday,Jira,Confluence,Trello,Asana,Slack,
+Python,SQL,Java,JavaScript,TypeScript,React,Node.js,Angular,C++,C#,HTML,CSS,PHP,Ruby,Rust,Golang,Kotlin,Swift,MATLAB,Simulink,SAS,SPSS,Stata,Pandas,NumPy,TensorFlow,PyTorch,
+AWS,Azure,Google Cloud,Docker,Kubernetes,Linux,Git,GitHub,MongoDB,PostgreSQL,MySQL,Splunk,Terraform,Jenkins,SolidWorks,AutoCAD,Revit,CATIA,ANSYS,Fusion 360,SketchUp,ArcGIS,QGIS,
+Systems Tool Kit,Raspberry Pi,Arduino,3D printing,CNC,GD&T,Lean,Six Sigma,PMP,Agile,Scrum,OSHA,HIPAA,NIST,ITAR,
+machine learning,deep learning,data analysis,data visualization,statistics,geospatial,remote sensing,satellite,cybersecurity,networking,technical support,software development,web development,
+project management,program management,product management,quality assurance,quality control,systems engineering,requirements analysis,finite element analysis,root cause analysis,
+social media,content creation,content marketing,email marketing,digital marketing,copywriting,copy editing,proofreading,SEO,branding,graphic design,photography,video editing,event planning,
+market research,public relations,fundraising,grant writing,customer service,sales,account management,inventory,merchandising,cash handling,scheduling,data entry,bookkeeping,payroll,budgeting,
+accounts payable,accounts receivable,financial analysis,recruiting,onboarding,training,teaching,lesson planning,curriculum development,tutoring,child care,patient care,CPR,First Aid,EMT,
+phlebotomy,medical records,medical billing,EPIC,case management,food safety,ServSafe,forklift,welding,drone,translation,Spanish,French""".replace("\n", "").split(",")
+
+
+def basic_profile(md):
+    """Without Claude: skills from the skills section and a list of programs, and titles of past jobs. She can fix them."""
+    from . import geo, match  # match uses this file too
+    md = strip_contact(md).replace("\u200b", "")
+    lines = [re.sub(r"[*_`>]+", "", x).strip() for x in md.splitlines()]
+    skills, inside = [], False
+    for raw, line in zip(md.splitlines(), lines):
+        text = line.lstrip("#").strip()
+        heading = raw.lstrip().startswith("#") or (text.isupper() and len(text.split()) <= 5) or (raw.strip().startswith("**") and raw.strip().endswith("**"))
+        if heading and text:
+            inside = bool(HEAD.search(text)) and len(text) < 60
+            continue
+        if inside and text:
+            skills += re.split(r"[,;|•·●]|\s[-–]\s", re.sub(r"^[-+•·●\s]*(?:[^:,]{2,40}:)?", "", text))
+    skills = [s.strip(" .-–()") for s in skills]
+    skills = [s for s in skills if 1 < len(s) <= 40 and len(s.split()) <= 4 and re.search(r"[A-Za-z]", s)]
+    for k in KNOWN:  # short names must match exactly: "Lean", not "lean"
+        if re.search(rf"(?<![\w+#]){re.escape(k)}(?![\w+#])", md, 0 if k[0].isupper() and " " not in k else re.I):
+            skills.append(k)
+    titles = []
+    for line in lines:
+        for part in re.split(r"[|,;/•·●\t–—@]|\s-\s|\s{2,}|\bat\b", line.lstrip("#-+ ")):
+            part = match.SENIOR.sub("", part).strip(" .:()")
+            if 1 < len(part.split()) <= 5 and JOB.search(part) and part[0].isupper() and "(" not in part and not part.endswith("s"):
+                titles.append(re.sub(r"\s+", " ", part))
+    place = next((f"{m[1]}, {m[2]}" for m in re.finditer(r"\b([A-Z][a-z]+(?: [A-Z][a-z]+){0,2}), ([A-Z]{2})\b", "\n".join(lines)) if m[2] in geo.STATES), "")
+    def once(items, most):
+        first = {}
+        for x in items:
+            first.setdefault(x.lower(), x)
+        return list(first.values())[:most]
+    skills, titles = once(skills, 25), once(titles, 6)
+    return {"titles": titles, "skills": skills, "location": place, "basic": True,
+            "summary": f"Past jobs: {', '.join(titles) or 'not listed'}. Skills: {', '.join(skills[:10]) or 'not listed'}."}
+
+
 def build_profile(md):
+    try:
+        return _read(md)
+    except ClaudeError:
+        return basic_profile(md)
+
+
+def _read(md):
     return ask(
         "<resume>\n" + strip_contact(md)[:20000] + "\n</resume>",
         "You read a resume and report what is in it. "

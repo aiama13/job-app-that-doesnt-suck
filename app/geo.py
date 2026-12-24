@@ -97,6 +97,19 @@ def states_in(text):
     return found
 
 
+LIVE_IN = re.compile(r"\b(?:must|need to|required to|have to|only (?:considering|accepting|hiring) candidates(?: who)?)\b[^.\n]{0,40}?\b(?:resid\w+|live|living|located|based)\b"
+                     r"[^.\n]{0,25}?\b(?:in|within)\b([^.\n]{0,160})", re.I)
+
+
+def only_in(text):
+    """States a remote job limits people to, such as 'TX,OK'. Empty if it doesn't say."""
+    for m in LIVE_IN.finditer(text or ""):
+        if not re.search(r"united states|\bU\.?S\.?A?\b|commut|miles", m[1]):
+            if found := states_in(m[1]):
+                return ",".join(sorted(found))
+    return ""
+
+
 def in_area(location, area):
     """True, False, or None when the posting gives no usable place."""
     location = (location or "").strip()

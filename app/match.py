@@ -1,4 +1,4 @@
-"""Filters out junk, then asks Claude how well each job fits."""
+"""Filters out junk, then scores how well each job fits: with Claude, or with simple points."""
 import json
 import re
 from collections import Counter
@@ -57,6 +57,36 @@ def rule_out(job):
 
 def _words(text):
     return set(re.findall(r"[a-z]{3,}", text.lower())) - {"and", "the", "for", "with"}
+
+
+SAME = {"developer": "engineer", "programmer": "engineer", "dev": "engineer", "system": "systems"}
+ROLES = {"engineer", "scientist", "analyst", "manager", "specialist", "coordinator", "assistant", "associate", "technician", "designer", "consultant",
+         "administrator", "representative", "director", "lead", "architect", "officer", "intern", "junior", "senior", "entry", "level"}
+
+
+def _title_words(title):
+    words = re.findall(r"[a-z0-9+#]+", re.sub(r"\([^)]*\)", " ", title.lower()))
+    words = [w[:-1] if len(w) > 4 and w.endswith("s") and w != "systems" and not w.endswith("ss") else w for w in words]
+    return {SAME.get(w, w) for w in words if len(w) > 1 or w in "cr"} - {"and", "the", "for", "with", "of", "in", "to", "at", "ii", "iii", "iv", "remote", "us", "usa"}
+
+
+def telling(title):
+    """The words that say what field a job is in. 'Engineer' alone fits too much, unless it is all there is."""
+    words = _title_words(title)
+    return {x for w in (words - ROLES) or words for x in {w} | {k for k, v in SAME.items() if v == w}}
+
+
+def closeness(title, wanted):
+    """0 to 1: how much a job title and the nearest wanted title have in common. Field words count double."""
+    def weigh(words):
+        return sum(1 if w in ROLES else 2 for w in words)
+    a, best = _title_words(title), 0
+    for t in wanted:
+        b = _title_words(t)
+        if a and b:  # words missing from the job title matter more than extra ones
+            both = weigh(a & b)
+            best = max(best, .75 * both / weigh(b) + .25 * both / weigh(a))
+    return best
 
 
 YEARS = re.compile(r"\b(\d{1,2})\s*(?:\+|(?:-|–|to)\s*\d+\+?)\s*years?[^.\n]{0,40}experience", re.I)
@@ -187,8 +217,13 @@ TITLES = {"type": "object", "properties": {"jobs": {"type": "array", "items": {"
     "required": ["jobs"]}
 
 
-def sort_titles(jobs, profile):
+def sort_titles(jobs, profile, ai=True):
     """For jobs with no description: a rough Close, Maybe or No from the title. Never a score. Returns the first error."""
+    if not ai:
+        for j in jobs:
+            near = closeness(j["title"], profile["titles"])
+            j["reason"] = "Close" if near > .8 else "Maybe" if near > .4 else "No"
+        return None
     who = (f"Person: {profile['summary']}\nWants: {', '.join(profile['titles'])}\nSkills: {', '.join(profile['skills'])}\n"
            f"Also looking for: {', '.join(profile.get('keywords', [])) or 'nothing extra'}\n{_leave_out(profile.get('skipped'))}\n")
     try:
@@ -203,6 +238,7 @@ def sort_titles(jobs, profile):
             for n, j in enumerate(batch):
                 j["reason"] = got.get(n, "Maybe")
     except claude.ClaudeError as e:
+        sort_titles([j for j in jobs if not j.get("reason")], profile, False)
         return str(e)
 
 
@@ -210,8 +246,27 @@ def _leave_out(words):
     return f"Never count these as a match: {', '.join(words)}\n" if words else ""
 
 
-def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False):
-    """Scores and saves in batches. Returns (saved, first error)."""
+HYBRID = re.compile(r"\bhybrid (?:role|position|schedule|work|job|model|remote)|\bdays (?:a|per) week (?:in|on|at)[ -](?:the |our )?(?:office|site)", re.I)
+
+
+def points(j, profile):
+    """A score without any AI: title 50, skills 40, experience 10."""
+    ad, desc = _plain(j["title"] + " " + (j.get("description") or "")), j.get("description") or ""
+    close = closeness(j["title"], profile["titles"])
+    hits = sum(_plain(k) in ad for k in dict.fromkeys(profile["skills"] + profile.get("keywords", [])) if _plain(k).strip())
+    years = [int(n) for n in YEARS.findall(desc)]
+    least = min(years) if years else None
+    fit = round(50 * close + 40 * min(hits, 6) / 6 + 10 * (least is None or least <= 2))
+    title = "Same title" if close > .8 else "Close title" if close > .5 else "Related title" if close else "Different title"
+    return {"fit": fit, "min_years": -1 if least is None else least, "scam": False,
+            "reason": f"{title}, {hits} of your skills" + (f", {least}+ years" if least else ""),
+            "kind": "internship" if re.search(r"\bintern(ship)?\b", j["title"], re.I) else j.get("kind") or "full_time",
+            "place": "hybrid" if HYBRID.search(desc) else "unknown"}
+
+
+def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True):
+    """Scores and saves in batches, with points if Claude can't answer. Returns (saved, first error)."""
+    errors = []
     resume = strip_contact((db.get("resume") or {}).get("markdown") or " ".join(profile["skills"]))
     who = (f"Person: {profile['summary']}\nWants: {', '.join(profile['titles'])}\n"
            f"Skills: {', '.join(profile['skills'])}\n"
@@ -220,10 +275,19 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False):
     def one(batch):
         if stopped():
             return []
+        if not ai:
+            return keep(batch, {i: points(j, profile) for i, j in enumerate(batch)})
         text = "\n\n".join(
             f"<job n=\"{i}\">\n{j['title']} | {j['company'][:60]} | {j['location'][:60]}\n{excerpt(j.get('description'), 1800)}\n</job>"
             for i, j in enumerate(batch))
-        got = {r["n"]: r for r in claude.ask(who + text, SYSTEM, SCHEMA, model=claude.LIGHT)["jobs"]}
+        try:
+            got = {r["n"]: r for r in claude.ask(who + text, SYSTEM, SCHEMA, model=claude.LIGHT)["jobs"]}
+        except claude.ClaudeError as e:
+            errors.append(str(e))
+            got = {i: points(j, profile) for i, j in enumerate(batch)}
+        return keep(batch, got)
+
+    def keep(batch, got):
         for i, j in enumerate(batch):
             r, desc = got.get(i), j.get("description") or ""
             if not r:
@@ -249,17 +313,12 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False):
         return batch
 
     batches = [jobs[i:i + BATCH] for i in range(0, len(jobs), BATCH)]
-    saved, error = 0, None
+    saved = 0
     with ThreadPoolExecutor(4) as ex:
         for f in as_completed([ex.submit(one, b) for b in batches]):
-            try:
-                done = f.result()
-            except claude.ClaudeError as e:
-                error = error or str(e)
-                continue
-            saved += sum(db.save_job(j) and not j.get("hidden_reason") for j in done)
+            saved += sum(db.save_job(j) and not j.get("hidden_reason") for j in f.result())
             on_batch(saved)
-    return saved, error
+    return saved, errors[0] if errors else None
 
 
 LEVELS = {"strong": 1, "partial": 0.5, "missing": 0}

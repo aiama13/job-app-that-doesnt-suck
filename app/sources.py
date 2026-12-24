@@ -358,13 +358,42 @@ def remote_us(job):
         or bool(re.fullmatch(r"\W*(remote)?\W*", loc, re.I)))
 
 
+ABROAD = re.compile(r"(?<!new )\bmexico\b|\b(canada|india|brazil|argentina|colombia|philippines|poland|romania|ukraine|spain|portugal|germany|france|ireland|"
+                    r"united kingdom|uk|israel|australia|singapore|japan|latam|emea|apac|puerto rico|costa rica)\b", re.I)
+
+
+UNCLEAR = "Location not listed"
+
+
+def off_limits(j, areas, remote):
+    """The one location rule, for every source: why a job doesn't fit the places, distance and remote setting. None if it does."""
+    place = (j.get("location") or "").strip()
+    if j.get("lat") is not None and j.get("lon") is not None:
+        near = joblist._near(j, areas)
+    else:
+        spots = [geo.in_area(place, a) for a in areas]
+        near = True if True in spots else None if None in spots else False
+        if near is False and not j.get("remote"):  # only names the state: can't tell
+            bare = re.sub(r",?\s*(usa?|united states)$", "", place, flags=re.I).strip().lower()
+            if any(bare in (s.lower(), geo.STATES[s].lower()) for a in areas for s in a["states"]):
+                near = None
+    if not j.get("remote"):
+        if near is None:  # kept only from a nearby employer's own site, or while the real place can still be looked up
+            return None if j.get("origin") == "nearby" or j.get("detail") else UNCLEAR
+        return None if near else "Outside your area"
+    if not remote:
+        return "Remote is off"
+    if near:
+        return None
+    if not remote_us(j) or (ABROAD.search(j["title"]) and not re.search(r"\bUSA?\b|united states", j["title"])):
+        return "Remote, but not where you are"
+    only = {s for s in (j.get("only_in") or "").split(",") if s}
+    if only and not only & {s for a in areas for s in a["states"]}:
+        return "Remote, but only in " + ", ".join(sorted(only))
+    return None
+
+
 def local_only(found, areas, remote):
     """Jobs in any of the places, plus US remote ones if wanted."""
     areas = areas if isinstance(areas, list) else [areas]
-    keep = []
-    for j in found:
-        spots = [geo.in_area(j["location"], a) for a in areas]
-        unknown = None in spots and True not in spots
-        if True in spots or (unknown and not j.get("remote")) or (remote and remote_us(j)):
-            keep.append(j)
-    return keep
+    return [j for j in found if not off_limits(j, areas, remote)]

@@ -59,7 +59,7 @@ function draw() {
   $('cv').classList.toggle('two', ready);
   if (!opened) { opened = true; $('cv').open = !ready; $('wants').open = !s.titles.length || !s.places.length; }
   $('drop-title').textContent = ready ? data.resume.name : 'Add resume';
-  $('drop-hint').textContent = ready ? 'Drop or click to replace' : 'PDF or Word. Drop it here or click.';
+  $('drop-hint').textContent = data.profile?.basic ? 'Read without Claude. Check your job titles and keywords.' : ready ? 'Drop or click to replace' : 'PDF or Word. Drop it here or click.';
   const few = (list, n) => list.length > n ? [...list.slice(0, n), `+${list.length - n}`] : list;
   const show = (id, list) => $(id).replaceChildren(...list.map(x => el('span', { className: 'chip' }, x)));
   show('cv-brief', ready ? [data.resume.name, ...few(data.profile.skills, 5)] : []);
@@ -69,7 +69,7 @@ function draw() {
   show('skills', ready ? data.profile.skills : []);
   $('radius').value = s.radius; $('remote').checked = s.remote;
   chips('titles', s.titles, 'Add a job title', 8, 0, async v => { s.titles = v; await saveSettings(); });
-  chips('places', s.places, 'City, State', 5, 0, async v => { s.places = v; await saveSettings(); });
+  chips('places', s.places, 'City, State', 5, 0, async v => { s.places = v; await saveSettings(); await load(); });
   chips('keywords', [...used, ...s.keywords.filter(k => !used.some(u => same(u, k)))], 'Add a keyword', 40, 0, async v => {
     const cv = ready ? data.profile.skills : [], has = k => v.some(x => same(x, k));
     s.skipped = cv.filter(k => !has(k));
@@ -77,6 +77,7 @@ function draw() {
     await saveSettings();
   }, x => used.includes(x));
   drawSources();
+  drawScoring();
   drawAddon();
   if (!ready) return;
   if (resumeShown !== data.resume.at) quiet(call('GET', '/api/resume.md').then(x => x.text()).then(t => { $('resume-text').textContent = t; resumeShown = data.resume.at; }));
@@ -105,10 +106,17 @@ function drawSources() {
     }, 'data-k': k }, el('img', { src: 'boards/' + ICONS[k], alt: '' }), el('span', {}, name), n > 0 && el('small', { title: 'Jobs in your list' }, String(n)), el('i', {}));
   }));
 }
+function drawScoring() {
+  const s = data.settings;
+  $('scoring').replaceChildren(el('button', { className: 'feed', role: 'switch', ariaChecked: String(s.ai),
+    title: 'On: Claude reads and scores up to 120 jobs a search. Off: points for job title, skills and experience, with no limit and no Claude. Jobs already scored keep their score.',
+    onclick: () => { s.ai = !s.ai; quiet(saveSettings()); draw(); $('scoring').firstChild.focus(); } }, el('span', {}, 'AI scoring'), el('i', {})));
+}
 const MARK = { waiting: '', now: '', done: '✓', failed: '!', stopped: '–' };
 function drawRun() {
   const r = data.run, on = data.settings.sources;
   $('go').disabled = r.running || !on.length;
+  $('go-new').hidden = !data.new_since && !data.jobs.length;  // nothing to be newer than yet
   $('go-new').disabled = r.running || !(on.includes('sites') || on.includes('indeed') || on.includes('linkedin'));
   $('stop').hidden = !r.running;
   $('stages').hidden = !r.stages.length;
@@ -163,7 +171,7 @@ const feedOf = j => j.origin === 'nearby' ? 'employers' : { 'US job list': 'site
 const fedBy = j => j.status === 'applied' || data.settings.sources.includes(feedOf(j));
 const isNew = j => !!data.new_since && j.first_seen >= data.new_since;
 const inView = (j, k) => fedBy(j) && (k === 'fresh' ? statusOf(j) === 'new' && isNew(j) : statusOf(j) === k);
-const statusOf = j => j.status !== 'new' ? j.status : j.hidden_reason === UNREAD && j.source === 'LinkedIn' ? 'unread' : j.hidden_reason ? 'filtered' : 'new';
+const statusOf = j => j.status !== 'new' ? j.status : j.off ? 'filtered' : j.hidden_reason === UNREAD && j.source === 'LinkedIn' ? 'unread' : j.hidden_reason ? 'filtered' : 'new';
 function daysOld(d) {
   const [y, m, day] = d.split('-').map(Number), now = new Date();
   return Math.max(0, Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(y, m - 1, day)) / 864e5));
@@ -188,6 +196,8 @@ const checks = j => { try { return JSON.parse(j.checks) || []; } catch { return 
 const LEVEL = { strong: 'Strong', partial: 'Partial', missing: 'Missing' };
 const BOARDS = { Indeed: 'indeed.png', LinkedIn: 'linkedin.png', 'Nearby employer': 'nearby.svg', 'Employer site': 'nearby.svg' };
 const pairs = j => { try { return JSON.parse(j.matches) || []; } catch { return []; } };
+// Remote jobs often name the employer's own city.
+const town = j => (j.location || '').replace(/\(?\bremote\b\)?|\bunited states( of america)?\b|\bUSA?\b/gi, '').replace(/^[\s,;·-]+|[\s,;·-]+$/g, '');
 // Every column: how to read it, show it and filter it. Blank values stay in when a number filter is on.
 const COLS = {
   fit: { name: 'Match', tip: 'How well it fits the resume, out of 100', ...atLeast(j => j.fit, j => j.fit == null ? null : String(j.fit), { 80: '80+', 70: '70+', 60: '60+', 50: '50+' }), down: true, sort: j => j.fit == null ? null : j.fit },
@@ -200,7 +210,7 @@ const COLS = {
   tfit: { name: 'Title match', tip: 'Judged by the title alone', ...pick(j => j.reason, { Close: 'Close', Maybe: 'Maybe' }) },
   applied: { name: 'Applied on', ...atMost(j => j.applied_on ? daysOld(j.applied_on) : null, j => j.applied_on && dateText(j.applied_on), { 7: '7 days', 14: '14 days', 30: '30 days' }) },
   notes: { name: 'Notes', ...text(j => j.notes) },
-  location: { name: 'Location', ...text(j => j.location || (j.remote ? 'Remote' : '')) },
+  location: { name: 'Location', ...text(j => j.remote ? 'Remote' + (town(j) ? ', listed in ' + town(j) : '') : j.location || 'Location not listed') },
   style: { name: 'Where', ...pick(j => j.work_style, STYLES) },
   kind: { name: 'Type', ...pick(j => j.kind || 'other', KINDS) },
   years: { name: 'Experience', tip: 'Least experience the posting asks for', ...atMost(j => j.min_years, j => j.min_years == null ? null : j.min_years === 0 ? 'None' : j.min_years + (j.min_years === 1 ? '+ year' : '+ years'), { 0: 'None', 1: 'Up to 1', 2: 'Up to 2' }) },
@@ -267,12 +277,16 @@ function drawFilters() {
   $('cols').querySelector('div').replaceChildren(...Object.entries(COLS).filter(([k]) => !['title', 'applied', 'notes', 'act', 'tfit'].includes(k)).map(([k, c]) => el('label', {},
     el('input', { type: 'checkbox', checked: !hiddenCols.has(k), onchange: e => { e.target.checked ? hiddenCols.delete(k) : hiddenCols.add(k); if (!e.target.checked) delete filters()[k]; store('filters2', allFilters); store('hiddenCols2', [...hiddenCols]); drawFilters(); drawRows(); } }), ' ' + c.name)));
 }
+let most = 200, mostFor = '';  // drawing thousands of rows at once is slow
 function drawRows() {
   const here = data.jobs.filter(j => inView(j, view)), shown = here.filter(keep).sort(order), cols = shownCols();
   $('cols').hidden = ['applied', 'unread'].includes(view);
   $('views').replaceChildren(...Object.entries(VIEWS).map(([k, n]) => el('button', { role: 'tab', title: k === 'unread' ? 'No description to compare. Click a job to read it on LinkedIn.' : '', ariaSelected: String(k === view), onclick: () => { view = k; store('view', k); document.activeElement.blur(); drawFilters(); drawRows(); } }, n, el('b', {}, String(data.jobs.filter(j => inView(j, k)).length)))));
   $('count').textContent = shown.length < here.length ? `Showing ${shown.length} of ${here.length}` : '';
-  $('rows').replaceChildren(...shown.flatMap(j => row(j, cols)));
+  const now = JSON.stringify([view, filters()]);
+  if (now !== mostFor) { most = 200; mostFor = now; }
+  $('rows').replaceChildren(...shown.slice(0, most).flatMap(j => row(j, cols)), ...(shown.length > most ? [el('tr', {}, el('td', { colSpan: cols.length },
+    el('button', { className: 'peek', onclick: () => { most += 200; drawRows(); } }, `Show more (${(shown.length - most).toLocaleString()} left)`)))] : []));
   $('empty').hidden = shown.length > 0;
   $('empty').textContent = here.length ? 'No jobs match these filters' : !data.settings.sources.length ? 'Turn on a job site' : view === 'fresh' ? 'No new jobs from the last search' : view !== 'new' ? 'Nothing here yet' : data.run.running ? 'Looking for jobs…' : 'No jobs yet';
 }
@@ -322,6 +336,7 @@ function row(j, cols) {
       const cs = proof(j), good = cs.filter(c => c.level !== 'missing');
       return td(el('div', { className: 'says' }, ...(good.length ? good : cs).slice(0, 2).map(says)), el('div', { className: 'tally' }, tally(j)));
     }
+    if (k === 'location' && j.remote) return td(el('div', { title: town(j) ? 'You can work from home. The employer listed it in ' + town(j) + '.' : '' }, 'Remote'), town(j) && el('small', {}, 'Listed in ' + town(j)));
     if (k === 'posted' && !v && j.seen) return td(el('div', { title: 'No posting date. The job was still listed on this day.' }, 'Seen ' + dateText(j.seen)));
     if (k === 'posted' && v) return td(el('div', {}, v), el('small', {}, age(j.posted)));
     return td(v ? el('div',  k === 'location' ? { title: v } : {}, v) : el('span', { className: 'none', title: 'Not listed' }, '–'));
@@ -352,14 +367,14 @@ function details(j) {
   const extra = Object.entries(COLS).filter(([k, c]) => !shownCols().some(([s]) => s === k) && !['reason', 'notes', 'applied', 'act', 'tfit'].includes(k) && c.show(j)).map(([, c]) => `${c.name}: ${c.show(j)}`);
   return el('div', { className: 'detail' },
     j.notes && el('section', {}, el('h3', {}, 'Notes'), el('div', { className: 'note' }, j.notes)),
-    j.hidden_reason && el('div', { className: 'flag' }, 'Filtered out: ' + j.hidden_reason),
+    (j.hidden_reason || j.off) && el('div', { className: 'flag' }, 'Filtered out: ' + (j.hidden_reason || j.off)),
     j.concern && el('div', { className: 'flag' }, 'Watch for: ' + j.concern),
     words.length > 0 && el('section', {}, el('h3', {}, 'Resume keywords that match'), el('div', { className: 'keys' }, ...words.map(w => el('span', { className: 'key ' + cs.find(c => c.evidence === w).level }, w)))),
     el('div', { className: 'sides' },
       el('section', {}, el('h3', {}, 'Side by side'), checks(j).length ? el('table', { className: 'checks' }, el('tbody', {},
         el('tr', {}, el('th', {}, 'Posting says'), el('th', {}, 'Resume says'), el('th', {}, 'Result')),
         ...cs.map(c => el('tr', {}, el('td', {}, c.need && el('b', {}, c.need + (c.must ? ' (required)' : '')), el('div', {}, `“${c.quote}”`)), el('td', {}, c.evidence ? `“${c.evidence}”` : 'Nothing found'),
-          el('td', {}, el('span', { className: 'key ' + c.level }, LEVEL[c.level])))))) : el('div', {}, el('p', {}, j.reason || 'Not compared yet'), j.has_text && el('button', { className: 'peek', title: 'Checks each requirement against your resume. Uses a little Claude.', onclick: e => { e.target.disabled = true; e.target.textContent = 'Comparing…'; quiet(call('POST', `/api/jobs/${j.id}/check`).finally(() => { load(); drawUsage(true); })); } }, 'Compare line by line')), extra.length > 0 && el('p', { className: 'none' }, extra.join(' · '))),
+          el('td', {}, el('span', { className: 'key ' + c.level }, LEVEL[c.level])))))) : el('div', {}, el('p', {}, j.reason || 'Not compared yet'), j.has_text && data.settings.ai && el('button', { className: 'peek', title: 'Checks each requirement against your resume. Uses a little Claude.', onclick: e => { e.target.disabled = true; e.target.textContent = 'Comparing…'; quiet(call('POST', `/api/jobs/${j.id}/check`).finally(() => { load(); drawUsage(true); })); } }, 'Compare line by line')), extra.length > 0 && el('p', { className: 'none' }, extra.join(' · '))),
       el('section', {}, el('h3', {}, 'Posting'), el('pre', {}, ...(texts[j.id] ? marked(texts[j.id].replace(/\*\*|\\(?=[^a-z0-9\s])/gi, ''), cs) : ['Loading…'])))));
 }
 let sized;

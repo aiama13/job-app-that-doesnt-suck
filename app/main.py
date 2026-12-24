@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import browser, claude, db, desktop, fill, match, pipeline, resume, sources
+from . import browser, claude, db, desktop, fill, geo, match, pipeline, resume, sources
 
 STATIC = Path(__file__).parent.parent / "static"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -50,6 +50,7 @@ class Settings(BaseModel):
     skipped: list[str] = Field([], max_length=40)  # resume keywords she took out
     radius: int = Field(10, ge=1, le=50)
     remote: bool = True
+    ai: bool = True  # Claude scores the jobs; off means simple points
     sources: list[str] = [s for s in sources.SOURCES if s != "linkedin"]  # it blocks after a few pages, so she turns it on herself
 
     @field_validator("sources")
@@ -80,12 +81,20 @@ def addon():
     return {"here": (STATIC.parent / "extension" / "manifest.json").exists(), "on": bool(db.get("addon_seen")), "folder": str(STATIC.parent / "extension"), "file": bool(db.get("resume_file"))}
 
 
+def placed(jobs, s):
+    """Marks jobs that don't fit the places, distance and remote setting as they are now. Nothing is lost: change them back and the jobs return."""
+    areas = [db.get(f"area3:{p.strip().lower()}:{s.radius}") for p in s.places]
+    if not areas or None in areas:  # a place we haven't looked up yet
+        return jobs
+    return [{**j, "off": sources.off_limits(j, areas, s.remote) if j["status"] == "new" else None} for j in jobs]
+
+
 @app.get("/api/state")
 def get_state():
     s = settings()
     res = db.get("resume")
     return {"resume": res and {"name": res["name"], "at": res.get("at")}, "profile": db.get("profile"), "settings": s,
-            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "addon": addon(), "collected": db.pool_size(), "resting": sources.linkedin_blocked(), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in db.list_jobs()]}
+            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "addon": addon(), "collected": db.pool_size(), "resting": sources.linkedin_blocked(), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in placed(db.list_jobs(), s)]}
 
 
 @app.get("/api/employers")
@@ -126,9 +135,10 @@ def upload(file: UploadFile):
         name = Path(file.filename or "resume").name[:100]
         raw = file.file.read(resume.MAX_BYTES + 1)
         md = resume.to_markdown(name, raw)
+        claude.retry()
         profile = resume.build_profile(md)
         s, old = settings(), db.get("profile") or {}
-        if not s.titles or s.titles == old.get("titles"):  # never replace a list she edited
+        if profile["titles"] and (not s.titles or s.titles == old.get("titles")):  # never replace a list she edited
             s.titles = tidy(profile["titles"])
         if not s.places and profile["location"]:
             s.places = [profile["location"]]
@@ -137,7 +147,7 @@ def upload(file: UploadFile):
         db.put("resume_file", {"filename": name, "type": mimetypes.guess_type(name)[0] or "application/octet-stream", "base64": base64.b64encode(raw).decode()})
         db.put("profile", profile)
         db.clear_new_jobs()
-    except (resume.ResumeError, claude.ClaudeError) as e:
+    except resume.ResumeError as e:
         raise HTTPException(400, str(e))
     finally:
         _upload.release()
@@ -156,6 +166,11 @@ def resume_md():
 def put_settings(s: Settings):
     s.titles, s.places, s.keywords, s.skipped = tidy(s.titles), tidy(s.places), tidy(s.keywords), tidy(s.skipped)
     db.put("settings", s.model_dump())
+    for p in s.places:  # so jobs already in the list can be checked against it
+        try:
+            geo.locate(p, s.radius)
+        except geo.GeoError:
+            pass  # a search will say so
     return {"ok": True}
 
 
@@ -185,7 +200,7 @@ def search(new: bool = False):
         raise HTTPException(400, "Turn on US job list, Indeed or LinkedIn first.")
     drop = {x.lower() for x in s.skipped}
     profile = {**profile, "skills": [x for x in profile["skills"] if x.lower() not in drop], "skipped": s.skipped}
-    ok = pipeline.start("all", pipeline.search, {**profile, "titles": s.titles, "keywords": s.keywords}, s.places, s.radius, s.remote, s.sources, new)
+    ok = pipeline.start("all", pipeline.search, {**profile, "titles": s.titles, "keywords": s.keywords, "ai": s.ai}, s.places, s.radius, s.remote, s.sources, new)
     if not ok:
         raise HTTPException(409, "A search is already running.")
     return {"ok": True}
@@ -193,9 +208,12 @@ def search(new: bool = False):
 
 @app.post("/api/jobs/{jid}/check")
 def check_one(jid: str):
+    if not settings().ai:
+        raise HTTPException(400, "Turn on AI scoring first.")
     job = next((j for j in db.list_jobs() if j["id"] == jid), None)
     if not job or not job["description"]:
         raise HTTPException(404, "No description to compare.")
+    claude.retry()
     error = match.check([job], skipped=settings().skipped)
     if error:
         raise HTTPException(400, error)
@@ -294,10 +312,7 @@ def fill_answers(f: Form):
         raise HTTPException(400, "Add your resume in the job app first.")
     if not f.fields:
         raise HTTPException(400, "No boxes to fill on this page.")
-    try:
-        return fill.answers([x.model_dump() for x in f.fields], f.file_names)
-    except claude.ClaudeError as e:
-        raise HTTPException(400, str(e))
+    return fill.answers([x.model_dump() for x in f.fields], f.file_names)
 
 
 @app.post("/api/fill/suggest")

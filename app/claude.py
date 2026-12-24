@@ -14,7 +14,22 @@ spent = {"cost": 0.0, "calls": 0}
 
 
 class ClaudeError(Exception):
-    pass
+    """gone=True: no use asking again soon (out of usage, signed out or not installed)."""
+    def __init__(self, text="", gone=False):
+        super().__init__(text)
+        self.gone = gone
+
+
+_gone = {"until": 0, "why": ""}  # after such an answer, everything uses its backup at once instead of waiting
+
+
+def is_gone():
+    return time.time() < _gone["until"]
+
+
+def retry():
+    """She started something new: ask Claude again."""
+    _gone["until"] = 0
 
 
 def find_exe():
@@ -30,7 +45,7 @@ def find_exe():
             return str(real)
         if not real.parent.parent.exists():
             return found  # installed some other way
-    raise ClaudeError("Claude Code is not installed.")
+    raise ClaudeError("Claude Code is not installed.", gone=True)
 
 
 def _workdir():
@@ -97,20 +112,33 @@ def _run(prompt, system, schema, tools="", timeout=240, effort="low", model=None
             spent["calls"] += 1
     if not result or result.get("is_error") or result.get("structured_output") is None:
         text = str((result or {}).get("result") or p.stderr or "no answer").strip()
-        low = text.lower()
-        if "limit" in low:
+        low, gone = text.lower(), True
+        if "limit" in low or "out of" in low or "credit balance" in low:
             text = "Claude plan limit reached. Try again later."
         elif "login" in low or "log in" in low or "authenticat" in low:
             text = "Claude is signed out. Open a terminal, type claude, and sign in."
-        raise ClaudeError(text[:200])
+        else:
+            gone = False
+        raise ClaudeError(text[:200], gone)
     return result["structured_output"], p.stdout
+
+
+def _try(*args):
+    if is_gone():
+        raise ClaudeError(_gone["why"], gone=True)
+    try:
+        return _run(*args)
+    except ClaudeError as e:
+        if e.gone:
+            _gone.update(until=time.time() + 300, why=str(e))
+        raise
 
 
 def ask(prompt, system, schema, timeout=240, effort="low", model=None):
     """One answer, no tools: job text from the web can't make Claude do anything."""
-    return _run(prompt, system, schema, "", timeout, effort, model)[0]
+    return _try(prompt, system, schema, "", timeout, effort, model)[0]
 
 
 def ask_web(prompt, system, schema, timeout=300):
     """Answer using web search only. Also returns the raw log, to check links are real."""
-    return _run(prompt, system, schema, "WebSearch", timeout)
+    return _try(prompt, system, schema, "WebSearch", timeout)

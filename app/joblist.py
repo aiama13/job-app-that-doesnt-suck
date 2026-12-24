@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+from collections import Counter
 
 import duckdb
 import httpx
@@ -9,9 +10,8 @@ import httpx
 from . import ats, db, geo, match, net
 
 LIST = "https://storage.stapply.ai/jobs/v1/all.parquet"
-NAME, MOST, NEARBY = "US job list", 300, 8  # descriptions read in one search; towns reach a little past the circle
+NAME, MOST, NEARBY = "US job list", 2000, 8  # descriptions read in one search; towns reach a little past the circle
 BOARDS = {"builtin"}  # pages on another job board, not the employer's own
-SAME = [{"developer", "engineer", "programmer"}]
 
 
 def _firm(company):
@@ -67,7 +67,7 @@ def search(titles, areas, remote, days, says_remote, tell=lambda *a: None):
     """Reads the list only if it changed, or if the search did. Otherwise the saved answer is used again."""
     tell("Checking for changes", 0, 2)
     tag = version()
-    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote, "undated"])
+    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote, "map"])
     jobs = db.pull(key) if tag else None
     if jobs is None:
         jobs = _read(titles, areas, remote, days, says_remote, tell)
@@ -81,14 +81,10 @@ def _seen(j):
     return bool(old) and old["hidden_reason"] != match.NO_TEXT
 
 
-def title_test(title):
-    """Every word must be in the job title, in any order. Returns (sql, values)."""
-    sql, values = [], []
-    for w in re.findall(r"[a-z0-9+#]+", title.lower()):
-        words = next((s for s in SAME if w in s), {w})
-        sql.append("regexp_matches(lower(title), ?)")
-        values.append(r"(^|[^a-z0-9])(" + "|".join(re.escape(x) for x in sorted(words)) + ")")
-    return "(" + " AND ".join(sql) + ")", values
+def title_test(titles):
+    """A pattern for job titles worth ranking: they share a telling word with one of ours."""
+    words = {w for t in titles for w in match.telling(t)}
+    return r"(^|[^a-z0-9])(" + "|".join(re.escape(w) for w in sorted(words)) + r")s?([^a-z0-9]|$)" if words else None
 
 
 def _ask(con, sql, values):
@@ -140,10 +136,10 @@ def _copy_key(j):
 
 
 def _read(titles, areas, remote, days, says_remote, tell):
-    tests = [title_test(t) for t in titles if re.search(r"[a-z0-9]", t.lower())]
-    if not tests:
+    test = title_test(titles)
+    if not test:
         return []
-    places, values = [], [v for _, vs in tests for v in vs]
+    places, values = [], [test]
     for a in areas:
         far = a["radius"] + NEARBY
         up, side = far / 69, far / 50  # degrees; a little wide, checked properly below
@@ -159,23 +155,25 @@ def _read(titles, areas, remote, days, says_remote, tell):
             FROM read_parquet('{LIST}', file_row_number=true)
             WHERE country_iso='US' AND NOT coalesce(is_stale, false)
             AND coalesce(nullif(posted_at, ''), fetched_at) >= strftime(now() - INTERVAL {int(days)} DAY, '%Y-%m-%d')
-            AND ({" OR ".join(sql for sql, _ in tests)}) AND ({where})""", values)
+            AND regexp_matches(lower(title), ?) AND ({where})""", values)
         jobs = {}
         for r in sorted(rows, key=lambda r: not r["posted_at"]):  # of two copies, keep the one with a date
             near = _near(r, areas)
             if not (r["url"] or "").startswith("http") or not (near or (remote and r["far"])):
                 continue
             j = {"n": r["n"], "title": (r["title"] or "").strip(), "company": (r["company"] or "").strip(), "location": (r["location"] or "").strip(),
-                 "url": r["url"], "source": NAME, "direct": int(r["ats_type"] not in BOARDS), "remote": int(bool(r["far"])), "far": not near,
+                 "url": r["url"], "source": NAME, "direct": int(r["ats_type"] not in BOARDS), "remote": int(bool(r["far"])), "far": not near, "lat": r["lat"], "lon": r["lon"],
                  "kind": ats._kind(r["employment_type"]), "salary": _pay(r), "posted": (r["posted_at"] or "")[:10],
                  "seen": None if r["posted_at"] else r["fetched_at"][:10], "description": ""}
-            if match.rule_out(j) or _seen(j):
-                continue
-            jobs.setdefault(_copy_key(j), j)
-        best = match.shortlist(list(jobs.values()), {"titles": titles, "skills": []})
-        undated = [j for j in best if j["seen"]]  # could be old, so they get a quarter of the room, or more if there is some left
-        dated = [j for j in best if not j["seen"]][:MOST - min(len(undated), MOST // 4)]
-        best = dated + undated[:MOST - len(dated)]
+            if not match.rule_out(j):
+                jobs.setdefault(_copy_key(j), j)
+        best, per = [], Counter()
+        for j in sorted(jobs.values(), key=lambda j: (-match.closeness(j["title"], titles), j["far"], bool(j["seen"]))):  # closest titles first
+            if len(best) == MOST:
+                break
+            if per[j["company"]] < match.PER_EMPLOYER and not _seen(j):
+                per[j["company"]] += 1
+                best.append(j)
         if not best or geo.stop.is_set():
             return []
         tell("Reading descriptions", 1, 2)

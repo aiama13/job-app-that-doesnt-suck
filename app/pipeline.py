@@ -25,6 +25,7 @@ def start(kind, fn, *args):
     def work():
         try:
             db.tidy()
+            claude.retry()
             fn(*args)
             state["step"] = "Stopped" if _stop.is_set() else "Done"
         except (claude.ClaudeError, geo.GeoError) as e:
@@ -42,6 +43,11 @@ def start(kind, fn, *args):
             state["running"] = False
     threading.Thread(target=work, daemon=True).start()
     return True
+
+
+def note(text):
+    if text not in state["notes"]:
+        state["notes"].append(text)
 
 
 def stage(key, status="now", text="", done=0, total=0):
@@ -118,29 +124,40 @@ def take_turns(jobs):
 
 
 def finish(found, origin, profile, areas, remote, since=0):
-    found = [j for j in found if match.related(j, profile)]
-    fresh = match.shortlist(prepare(found, origin), profile)
+    ai = profile.get("ai", True)
+    aside = 0
+
+    def fits(j):
+        """Drops what is outside the area. What doesn't say goes to Filtered out, so she can still look."""
+        nonlocal aside
+        why = sources.off_limits(j, areas, remote)
+        if why == sources.UNCLEAR:
+            aside += 1
+            if aside <= 150:
+                db.save_job({**j, "hidden_reason": why})
+        return not why
+    found = [j for j in found if match.related(j, profile) and sources.off_limits(j, areas, remote) in (None, sources.UNCLEAR)]
+    fresh = match.shortlist([j for j in prepare(found, origin) if fits(j)], profile)
     bare = [j for j in fresh if j["source"] == "LinkedIn" and not j.get("description")]
     if bare and not _stop.is_set():
         stage("sort", text="Sorting LinkedIn titles")
-        error = match.sort_titles(bare, profile)
+        error = match.sort_titles(bare, profile, ai)
         if error:
-            state["notes"].append("LinkedIn titles not sorted: " + error)
+            note("LinkedIn titles sorted without Claude: " + error)
         for j in bare:  # kept with a link in their own tab, never scored
             db.save_job({**j, "hidden_reason": "Title doesn't fit" if j.get("reason") == "No" else match.NO_TEXT})
     left = {id(j) for j in bare}
     fresh = take_turns([j for j in fresh if id(j) not in left])
-    if len(fresh) > match.CAP:
-        state["notes"].append(f"Scored the closest {match.CAP} of {len(fresh)} new jobs. Search again to score more.")
-        fresh = fresh[:match.CAP]
-    vague = [j for j in fresh if j.get("detail")]
+    fresh, later = (fresh[:match.CAP], fresh[match.CAP:]) if ai else (fresh, [])
     ats.fill_details(fresh)  # this can reveal the real place
-    gone = {id(j) for j in vague} - {id(j) for j in sources.local_only(vague, areas, remote)}
-    fresh = [j for j in fresh if id(j) not in gone and not too_old(j)]
+    fresh = [j for j in fresh if not too_old(j) and fits(j)]
     stage("sort", text="Reading descriptions")
     nearby.fill_text(fresh)
     ready = []
     for j in fresh:  # never score a job without knowing what it asks for
+        j["only_in"] = geo.only_in(j.get("description")) if j.get("remote") else ""
+        if not fits(j):  # the description can limit where a remote person lives
+            continue
         why = match.rule_out(j) or (match.NO_TEXT if len(j.get("description") or "") < match.MIN_TEXT else None)
         if why:
             db.save_job({**j, "hidden_reason": why})
@@ -154,14 +171,18 @@ def finish(found, origin, profile, areas, remote, since=0):
         state["found"] = n
         stage("sort", text=f"{n} good so far", done=at["n"], total=size)
     stage("sort", text="Comparing with your resume", total=size)
-    saved, error = match.score(fresh, profile, scored, _stop.is_set)
+    saved, error = match.score(fresh, profile, scored, _stop.is_set, ai)
     if error:
-        state["notes"].append("Some jobs not sorted: " + error)
-        stage("sort", "failed", error)
-        return
+        note(f"Some jobs were scored with simple points. {error}")
     if _stop.is_set():
         return
+    if later and claude.is_gone():  # points have no limit, so do the rest too
+        return finish(later, origin, {**profile, "ai": False}, areas, remote, since)
+    if later:
+        note(f"Scored the closest {match.CAP} of {match.CAP + len(later)} new jobs. Search again to score more.")
     stage("sort", "done", f"{saved} new {'match' if saved == 1 else 'matches'}")
+    if not ai or claude.is_gone():
+        return stage("check", "stopped", "Skipped")
     best = db.to_check(match.DEEP, since)  # older ones can be compared one by one in See match
     if best:
         stage("check", text="Line by line", total=len(best))
@@ -179,7 +200,7 @@ def search(profile, places, radius, remote, enabled, new=False):
     began = time.time()
     names = [s for s in sources.SOURCES if s in enabled and not (new and s == "employers")]
     state["stages"] = [{"key": k, "name": n, "status": "waiting", "text": "Waiting", "done": 0, "total": 0} for k, n in
-                       [(s, sources.SOURCES[s]) for s in names] + [("sort", "Match to resume"), ("check", "Check requirements")]]
+                       [(s, sources.SOURCES[s]) for s in names] + [("sort", "Match to resume")] + ([("check", "Check requirements")] if profile.get("ai", True) else [])]
     if db.list_jobs():  # on the very first search everything is new, so nothing is flagged
         db.put("new_since", began)
     areas = [geo.locate(p, radius) for p in places]
@@ -206,8 +227,6 @@ def search(profile, places, radius, remote, enabled, new=False):
     if _stop.is_set():
         return
     found = [j for j in found if not too_old(j)]
-    if not remote:
-        found = [j for j in found if not j.get("remote")]
     if found:
         stage("sort", text="Removing repeats")
         finish(found, "boards", profile, areas, remote, began)
@@ -255,7 +274,9 @@ def _one_feed(name, profile, places, areas, radius, remote, new):
     def attempt(fn):
         try:
             return fn()
-        except (claude.ClaudeError, geo.GeoError, sources.Resting) as e:
+        except claude.ClaudeError as e:  # the rest of this feed still works
+            note(f"Some employers may be missing. {e}")
+        except (geo.GeoError, sources.Resting) as e:
             problems.append(str(e))
         except Exception as e:
             print(f"{name}: {e!r}")
@@ -295,7 +316,7 @@ def _nearby(profile, places, radius, remote):
     for area in areas:
         everyone, problems = nearby.local_employers(profile, area)
         if problems:
-            state["notes"].append("Some employers may be missing. " + problems[0])
+            note("Some employers may be missing. " + problems[0])
         if _stop.is_set():
             return []
         stage("employers", text="Picking the best employers")
