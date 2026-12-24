@@ -264,8 +264,9 @@ def points(j, profile):
             "place": "hybrid" if HYBRID.search(desc) else "unknown"}
 
 
-def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True):
-    """Scores and saves in batches, with points if Claude can't answer. Returns (saved, first error)."""
+def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True, again=False):
+    """Scores and saves in batches. again=True: these are in the list with points, which stay if Claude can't answer.
+    Returns (good ones saved, first error)."""
     errors = []
     resume = strip_contact((db.get("resume") or {}).get("markdown") or " ".join(profile["skills"]))
     who = (f"Person: {profile['summary']}\nWants: {', '.join(profile['titles'])}\n"
@@ -276,7 +277,7 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True
         if stopped():
             return []
         if not ai:
-            return keep(batch, {i: points(j, profile) for i, j in enumerate(batch)})
+            return keep(batch, {i: points(j, profile) for i, j in enumerate(batch)}, "points")
         text = "\n\n".join(
             f"<job n=\"{i}\">\n{j['title']} | {j['company'][:60]} | {j['location'][:60]}\n{excerpt(j.get('description'), 1800)}\n</job>"
             for i, j in enumerate(batch))
@@ -284,15 +285,20 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True
             got = {r["n"]: r for r in claude.ask(who + text, SYSTEM, SCHEMA, model=claude.LIGHT)["jobs"]}
         except claude.ClaudeError as e:
             errors.append(str(e))
+            if again:
+                return []
             got = {i: points(j, profile) for i, j in enumerate(batch)}
-        return keep(batch, got)
+            return keep(batch, got, "points")
+        return keep(batch, got, "ai")
 
-    def keep(batch, got):
+    def keep(batch, got, by):
+        done = []
         for i, j in enumerate(batch):
             r, desc = got.get(i), j.get("description") or ""
             if not r:
                 continue
-            j.update(fit=max(0, min(100, r["fit"])), reason=r["reason"][:120], kind=j.get("kind") or r["kind"])
+            j.update(fit=max(0, min(100, r["fit"])), reason=r["reason"][:120], kind=r["kind"] if again else j.get("kind") or r["kind"], scored=by)
+            done.append(j)
             j["min_years"] = r["min_years"] if r["min_years"] >= 0 else None
             j["work_style"] = r["place"] if r["place"] != "unknown" else "remote" if j.get("remote") else None
             j["portfolio"] = int(bool(re.search(r"\bportfolio|work samples", desc, re.I)))
@@ -310,13 +316,13 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False, ai=True
                 j["hidden_reason"] = f"Wants {r['min_years']}+ years"
             elif r["fit"] < 30:
                 j["hidden_reason"] = "Poor match"
-        return batch
+        return done if again else batch
 
     batches = [jobs[i:i + BATCH] for i in range(0, len(jobs), BATCH)]
     saved = 0
     with ThreadPoolExecutor(4) as ex:
         for f in as_completed([ex.submit(one, b) for b in batches]):
-            saved += sum(db.save_job(j) and not j.get("hidden_reason") for j in f.result())
+            saved += sum((db.rescore(j) if again else db.save_job(j)) and not j.get("hidden_reason") for j in f.result())
             on_batch(saved)
     return saved, errors[0] if errors else None
 

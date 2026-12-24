@@ -13,7 +13,7 @@ DATA = Path(os.environ.get("JOBFINDER_DATA") or Path(__file__).parent.parent / "
 _lock = threading.RLock()
 _conn = None
 
-JOB_FIELDS = ["early", "clearance", "seen", "lat", "lon", "only_in", "title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
+JOB_FIELDS = ["early", "clearance", "seen", "lat", "lon", "only_in", "scored", "title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
               "description", "remote", "direct", "fit", "reason", "concern", "hidden_reason", "min_years",
               "work_style", "portfolio", "software", "matches", "checks"]
 COMPANY_FIELDS = ["domain", "name", "website", "type", "distance", "town", "area", "rank", "status",
@@ -46,7 +46,7 @@ def conn():
             have = {r["name"] for r in _conn.execute("PRAGMA table_info(jobs)")}
             for col, kind in (("min_years", "INTEGER"), ("work_style", "TEXT"),
                               ("portfolio", "INTEGER"), ("software", "TEXT"), ("matches", "TEXT"), ("checks", "TEXT"),
-                              ("applied_on", "TEXT"), ("notes", "TEXT"), ("early", "INTEGER"), ("clearance", "INTEGER"), ("seen", "TEXT"), ("lat", "REAL"), ("lon", "REAL"), ("only_in", "TEXT")):  # older saved data
+                              ("applied_on", "TEXT"), ("notes", "TEXT"), ("early", "INTEGER"), ("clearance", "INTEGER"), ("seen", "TEXT"), ("lat", "REAL"), ("lon", "REAL"), ("only_in", "TEXT"), ("scored", "TEXT")):  # older saved data
                 if col not in have:
                     _conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {kind}")
         return _conn
@@ -223,7 +223,21 @@ def to_check(limit, since=0):
     with _lock:
         return [dict(r) for r in conn().execute(
             "SELECT * FROM jobs WHERE checks IS NULL AND hidden_reason IS NULL AND status='new' "
-            "AND length(description) > 300 AND fit IS NOT NULL AND first_seen>=? ORDER BY fit DESC, first_seen DESC LIMIT ?", (since, limit))]
+            "AND length(description) > 300 AND fit IS NOT NULL AND COALESCE(scored,'ai')!='points' AND first_seen>=? ORDER BY fit DESC, first_seen DESC LIMIT ?", (since, limit))]
+
+
+def by_points():
+    """Jobs in the list that only have a points score, best first."""
+    with _lock:
+        return [dict(r) for r in conn().execute(
+            "SELECT * FROM jobs WHERE scored='points' AND hidden_reason IS NULL AND status='new' ORDER BY fit DESC, COALESCE(remote,0), first_seen DESC")]
+
+
+def rescore(job):
+    """Claude's score replaces the points. False if she moved the job meanwhile."""
+    names = ["fit", "reason", "kind", "min_years", "work_style", "hidden_reason", "scored"]
+    with _lock, conn() as c:
+        return bool(c.execute(f"UPDATE jobs SET {','.join(n + '=?' for n in names)} WHERE id=? AND status='new'", [job.get(n) for n in names] + [job["id"]]).rowcount)
 
 
 def save_check(jid, checks, fit):

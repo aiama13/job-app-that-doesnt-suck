@@ -94,7 +94,7 @@ def get_state():
     s = settings()
     res = db.get("resume")
     return {"resume": res and {"name": res["name"], "at": res.get("at")}, "profile": db.get("profile"), "settings": s,
-            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "addon": addon(), "collected": db.pool_size(), "resting": sources.linkedin_blocked(), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in placed(db.list_jobs(), s)]}
+            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "addon": addon(), "collected": db.pool_size(), "batch": match.CAP, "resting": sources.linkedin_blocked(), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in placed(db.list_jobs(), s)]}
 
 
 @app.get("/api/employers")
@@ -185,22 +185,39 @@ def quit_app():
     return {"ok": bool(done)}
 
 
-@app.post("/api/search")
-def search(new: bool = False):
-    profile, s = db.get("profile"), settings()
+def searcher(s):
+    """Her profile, with her own titles and keywords, minus the ones she took out."""
+    profile = db.get("profile")
     if not profile:
         raise HTTPException(400, "Add a resume first.")
     if not s.titles:
         raise HTTPException(400, "Add a job title first.")
     if not s.places:
         raise HTTPException(400, "Add a location first.")
+    drop = {x.lower() for x in s.skipped}
+    return {**profile, "skills": [x for x in profile["skills"] if x.lower() not in drop], "skipped": s.skipped, "titles": s.titles, "keywords": s.keywords, "ai": s.ai}
+
+
+@app.post("/api/comb")
+def comb():
+    s = settings()
+    profile = searcher(s)
+    if not s.ai:
+        raise HTTPException(400, "Turn on AI scoring first.")
+    if not pipeline.start("comb", pipeline.comb_more, profile, s.places, s.radius, s.remote):
+        raise HTTPException(409, "A search is already running.")
+    return {"ok": True}
+
+
+@app.post("/api/search")
+def search(new: bool = False):
+    s = settings()
+    profile = searcher(s)
     if not set(s.sources) & set(sources.SOURCES):
         raise HTTPException(400, "Turn on at least one job site.")
     if new and not {"sites", "indeed", "linkedin"} & set(s.sources):
         raise HTTPException(400, "Turn on US job list, Indeed or LinkedIn first.")
-    drop = {x.lower() for x in s.skipped}
-    profile = {**profile, "skills": [x for x in profile["skills"] if x.lower() not in drop], "skipped": s.skipped}
-    ok = pipeline.start("all", pipeline.search, {**profile, "titles": s.titles, "keywords": s.keywords, "ai": s.ai}, s.places, s.radius, s.remote, s.sources, new)
+    ok = pipeline.start("all", pipeline.search, profile, s.places, s.radius, s.remote, s.sources, new)
     if not ok:
         raise HTTPException(409, "A search is already running.")
     return {"ok": True}

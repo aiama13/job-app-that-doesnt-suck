@@ -551,7 +551,7 @@ def test_new_search_skips_local_and_flags_only_new(monkeypatch):
         raise sources.Resting("Blocked by LinkedIn. Try again in 9 min.")
     monkeypatch.setattr(sources, "linkedin", rest)
     monkeypatch.setattr(pipeline, "_nearby", lambda *a: pytest.fail("local search ran"))
-    monkeypatch.setattr(pipeline, "finish", lambda found, o, p, a, r, since: [db.save_job({**j, "origin": o}) for j in found])
+    monkeypatch.setattr(pipeline, "finish", lambda found, o, p, a, r: [db.save_job({**j, "origin": o}) for j in found])
     pipeline._stop.clear()
     pipeline.search(PROFILE, ["Denver, CO"], 10, True, ["indeed", "linkedin", "employers"], True)
     assert ran == [("indeed", True)]
@@ -1049,7 +1049,8 @@ def test_search_finishes_without_claude(monkeypatch, no_claude):
     assert [j["fit"] > 0 and not j["hidden_reason"] for j in db.list_jobs()] == [True] * 5  # the ones past the limit too
     assert visited == ["a.com"] and not pipeline.state["error"] and not geo.stop.is_set()
     assert "failed" not in [s["status"] for s in pipeline.state["stages"]]
-    assert len([n for n in pipeline.state["notes"] if "simple points" in n]) == 1
+    assert len([n for n in pipeline.state["notes"] if "keep their points" in n]) == 1
+    assert {j["scored"] for j in db.list_jobs()} == {"points"}
 
 
 def test_local_employers_without_claude(monkeypatch, no_claude):
@@ -1159,3 +1160,31 @@ def test_jobs_with_no_clear_place(monkeypatch):
     geo.stop.clear()
     pipeline.finish(js, "boards", {**PROFILE, "ai": False}, [AREA], True)
     assert {j["company"]: j["hidden_reason"] for j in db.list_jobs()} == {"A": None, "C": "Location not listed", "D": "Location not listed", "E": None}
+
+
+def test_points_for_all_then_claude_reads_the_best(monkeypatch):
+    monkeypatch.setattr(match, "CAP", 2)
+    monkeypatch.setattr(nearby, "fill_text", lambda jobs: None)
+    monkeypatch.setattr(geo, "locate", lambda *a: AREA)
+    text = "We make good things. " * 20
+    js = [job(title="Marketing Assistant", company=c, url=f"https://x.com/{c}", description=d + text) for c, d in (("Best", "Use Canva. "), ("Also", "Use Canva. "), ("Third", ""))]
+    js.append(job(title="Marketing Assistant", company="Away", url="https://x.com/away", location="Austin, TX", description="Use Canva. " + text))
+    monkeypatch.setattr(sources, "indeed", lambda *a: [dict(j) for j in js])
+    asked = []
+
+    def ask(prompt, system, schema, **k):
+        if schema is match.CHECK:
+            return {"jobs": []}
+        asked.append(re.findall(r"Assistant \| (\w+)", prompt))
+        return {"jobs": [{"n": i, "fit": 90 if c != "Also" else 10, "reason": "r", "min_years": 0, "kind": "full_time", **MORE} for i, c in enumerate(asked[-1])]}
+    monkeypatch.setattr(claude, "ask", ask)
+    geo.stop.clear()
+    pipeline.state.update(notes=[], stages=[])
+    pipeline.search({**PROFILE, "ai": True}, ["x"], 10, True, ["indeed"])
+    got = {j["company"]: (j["scored"], j["hidden_reason"]) for j in db.list_jobs()}
+    assert sorted(asked[0]) == ["Also", "Best"] and len(asked) == 1
+    assert got == {"Best": ("ai", None), "Also": ("ai", "Poor match"), "Third": ("points", None)}
+    pipeline.comb_more({**PROFILE, "ai": True}, ["x"], 10, True)
+    assert asked[1:] == [["Third"]] and not db.by_points()
+    pipeline.comb_more({**PROFILE, "ai": True}, ["x"], 10, True)
+    assert len(asked) == 2 and [s["status"] for s in pipeline.state["stages"]] == ["done", "done"]

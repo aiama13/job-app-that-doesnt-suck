@@ -18,7 +18,7 @@ Original plugin by njori.
 
 - Resume, jobs and notes are saved in `data/` on this computer. Delete that folder to start over. Applied jobs stay forever; other jobs are removed after 45 days.
 - Resume text goes to Claude, without email or phone number.
-- **AI scoring** under **Looking for** is on to start. Off, jobs are scored with simple points and no Claude. Claude is still used to read the resume, search the local web and fill forms.
+- **AI scoring** under **Looking for** is on to start. Every job gets a points score, then Claude reads the best 120. **Score more with AI** does the next ones. Off, only points are used. Claude is still used to read the resume, search the local web and fill forms.
 - If Claude runs out, the app keeps working with simple rules. It may miss some local employers, leaves harder form questions blank, and can't write drafts.
 - LinkedIn is off to start, because it blocks often. Turn it on under **Looking for**. Its jobs are collected in the background, a few pages at a time, while the app is running. Leave it running to build a bigger list.
 - LinkedIn and Indeed are read without an account. Their rules don't allow automated reading, and they may block it at times. Turn either off with its button.

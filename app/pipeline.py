@@ -123,7 +123,8 @@ def take_turns(jobs):
     return [j for turn in zip_longest(*lines.values()) for j in turn if j]
 
 
-def finish(found, origin, profile, areas, remote, since=0):
+def finish(found, origin, profile, areas, remote):
+    """Gives every job that fits a points score. Claude looks at the best ones afterwards, in comb()."""
     ai = profile.get("ai", True)
     aside = 0
 
@@ -148,7 +149,6 @@ def finish(found, origin, profile, areas, remote, since=0):
             db.save_job({**j, "hidden_reason": "Title doesn't fit" if j.get("reason") == "No" else match.NO_TEXT})
     left = {id(j) for j in bare}
     fresh = take_turns([j for j in fresh if id(j) not in left])
-    fresh, later = (fresh[:match.CAP], fresh[match.CAP:]) if ai else (fresh, [])
     ats.fill_details(fresh)  # this can reveal the real place
     fresh = [j for j in fresh if not too_old(j) and fits(j)]
     stage("sort", text="Reading descriptions")
@@ -171,19 +171,39 @@ def finish(found, origin, profile, areas, remote, since=0):
         state["found"] = n
         stage("sort", text=f"{n} good so far", done=at["n"], total=size)
     stage("sort", text="Comparing with your resume", total=size)
-    saved, error = match.score(fresh, profile, scored, _stop.is_set, ai)
-    if error:
-        note(f"Some jobs were scored with simple points. {error}")
+    saved, _ = match.score(fresh, profile, scored, _stop.is_set, ai=False)
     if _stop.is_set():
         return
-    if later and claude.is_gone():  # points have no limit, so do the rest too
-        return finish(later, origin, {**profile, "ai": False}, areas, remote, since)
-    if later:
-        note(f"Scored the closest {match.CAP} of {match.CAP + len(later)} new jobs. Search again to score more.")
     stage("sort", "done", f"{saved} new {'match' if saved == 1 else 'matches'}")
-    if not ai or claude.is_gone():
+
+
+def comb(profile, areas, remote):
+    """Claude reads the best jobs that only have points, then checks the very best line by line."""
+    best = []
+    for j in db.by_points():
+        if len(best) < match.CAP and not sources.off_limits(j, areas, remote):
+            j["far"] = bool(j["remote"]) and sources.off_limits({**j, "remote": 0}, areas, remote) == "Outside your area"
+            best.append(j)
+    if not best:
+        stage("comb", "done", "Nothing left to read")
+        return stage("check", "done", "Nothing to check")
+    seen = {"n": 0}
+
+    def read(_):
+        seen["n"] = min(len(best), seen["n"] + match.BATCH)
+        stage("comb", text="Reading the best ones", done=seen["n"], total=len(best))
+    stage("comb", text="Reading the best ones", total=len(best))
+    good, error = match.score(best, profile, read, _stop.is_set, again=True)
+    if error:
+        note(f"Claude didn't read them all, so the rest keep their points. {error}")
+    if _stop.is_set():
+        return
+    done = sum(j["scored"] == "ai" for j in best)
+    stage("comb", "done" if done else "stopped", f"{done} read, {good} kept" if done else "Skipped")
+    if claude.is_gone():
         return stage("check", "stopped", "Skipped")
-    best = db.to_check(match.DEEP, since)  # older ones can be compared one by one in See match
+    ids = {j["id"] for j in best}
+    best = [j for j in db.to_check(5000) if j["id"] in ids][:match.DEEP]  # older ones can be compared one by one in See match
     if best:
         stage("check", text="Line by line", total=len(best))
         error = match.check(best, lambda n: (
@@ -194,13 +214,22 @@ def finish(found, origin, profile, areas, remote, since=0):
     stage("check", "done", f"{len(best)} checked" if best else "Nothing to check")
 
 
+AI_STAGES = [("comb", "Claude reads the best"), ("check", "Check requirements")]
+
+
+def comb_more(profile, places, radius, remote):
+    """The next best ones, without searching again."""
+    state["stages"] = [{"key": k, "name": n, "status": "waiting", "text": "Waiting", "done": 0, "total": 0} for k, n in AI_STAGES]
+    comb(profile, [geo.locate(p, radius) for p in places], remote)
+
+
 def search(profile, places, radius, remote, enabled, new=False):
     """Searches the feeds at the same time, then sorts everything found.
     new=True asks Indeed and LinkedIn only for jobs posted since the last pull."""
     began = time.time()
     names = [s for s in sources.SOURCES if s in enabled and not (new and s == "employers")]
     state["stages"] = [{"key": k, "name": n, "status": "waiting", "text": "Waiting", "done": 0, "total": 0} for k, n in
-                       [(s, sources.SOURCES[s]) for s in names] + [("sort", "Match to resume")] + ([("check", "Check requirements")] if profile.get("ai", True) else [])]
+                       [(s, sources.SOURCES[s]) for s in names] + [("sort", "Match to resume")] + (AI_STAGES if profile.get("ai", True) else [])]
     if db.list_jobs():  # on the very first search everything is new, so nothing is flagged
         db.put("new_since", began)
     areas = [geo.locate(p, radius) for p in places]
@@ -229,10 +258,13 @@ def search(profile, places, radius, remote, enabled, new=False):
     found = [j for j in found if not too_old(j)]
     if found:
         stage("sort", text="Removing repeats")
-        finish(found, "boards", profile, areas, remote, began)
-    for key in ("sort", "check"):
-        if any(s["key"] == key and s["status"] in ("waiting", "now") for s in state["stages"]) and not _stop.is_set():
-            stage(key, "done", "Nothing new")
+        finish(found, "boards", profile, areas, remote)
+    if _stop.is_set():
+        return
+    if any(s["key"] == "sort" and s["status"] in ("waiting", "now") for s in state["stages"]):
+        stage("sort", "done", "Nothing new")
+    if profile.get("ai", True):
+        comb(profile, areas, remote)
 
 
 def _linkedin(others, out, *args):

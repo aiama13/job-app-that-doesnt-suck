@@ -109,7 +109,7 @@ function drawSources() {
 function drawScoring() {
   const s = data.settings;
   $('scoring').replaceChildren(el('button', { className: 'feed', role: 'switch', ariaChecked: String(s.ai),
-    title: 'On: Claude reads and scores up to 120 jobs a search. Off: points for job title, skills and experience, with no limit and no Claude. Jobs already scored keep their score.',
+    title: 'Every job gets points for title, skills and experience. On: Claude then reads the best 120. Off: points only.',
     onclick: () => { s.ai = !s.ai; quiet(saveSettings()); draw(); $('scoring').firstChild.focus(); } }, el('span', {}, 'AI scoring'), el('i', {})));
 }
 const MARK = { waiting: '', now: '', done: '✓', failed: '!', stopped: '–' };
@@ -118,6 +118,9 @@ function drawRun() {
   $('go').disabled = r.running || !on.length;
   $('go-new').hidden = !data.new_since && !data.jobs.length;  // nothing to be newer than yet
   $('go-new').disabled = r.running || !(on.includes('sites') || on.includes('indeed') || on.includes('linkedin'));
+  const left = data.jobs.filter(j => inView(j, 'new') && j.scored === 'points').length;
+  $('go-ai').hidden = r.running || !data.settings.ai || !left;
+  $('go-ai').textContent = `Score ${Math.min(left, data.batch)} more with AI`;
   $('stop').hidden = !r.running;
   $('stages').hidden = !r.stages.length;
   $('stages').replaceChildren(...r.stages.map(s => {
@@ -246,6 +249,7 @@ function keep(j) {
 }
 function order(a, b) {
   const sort = sortNow();
+  if (sort.col === 'fit' && sort.down && (a.scored === 'points') !== (b.scored === 'points')) return a.scored === 'points' ? 1 : -1;  // the two scales differ: Claude's go first
   const f = COLS[sort.col].sort || COLS[sort.col].value, x = f(a), y = f(b), ex = x == null || x === '', ey = y == null || y === '';
   if (ex || ey) return ex - ey;
   return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * (sort.down ? -1 : 1);
@@ -329,7 +333,7 @@ function row(j, cols) {
     if (k === 'act') return td(...actions(j));
     if (k === 'notes') return td(el('div', { className: j.notes ? 'note' : 'none' }, j.notes || 'No notes'));
     const v = c.show(j);
-    if (k === 'fit' && v) { const [cls, name] = matchLevel(j.fit); return td(el('div', { className: cls, title: name + (j.checks ? ', from the requirements check' : ', quick score only') }, v), !j.checks && el('small', { title: 'Not checked line by line yet' }, 'quick')); }
+    if (k === 'fit' && v) { const [cls, name] = matchLevel(j.fit); return td(el('div', { className: cls, title: name + (j.checks ? ', from the requirements check' : ', quick score only') }, v), el('small', { title: j.scored === 'points' ? 'Points for title, skills and experience' : j.checks ? 'Claude checked it line by line' : 'Claude read it, but not line by line yet' }, j.scored === 'points' ? 'Points' : 'AI')); }
     if (k === 'source') return td(el('img', { className: 'board', src: `boards/${BOARDS[v] || 'employer.svg'}`, alt: v, title: v }));
     if (k === 'reason' && !checks(j).length) return td(el('div', {}, j.reason || 'Not compared yet'), pairs(j).length > 0 && el('div', { className: 'keys' }, ...pairs(j).slice(0, 6).map(p => el('span', { className: 'key strong', title: 'In the posting and your resume' }, p.resume))));
     if (k === 'reason') {
@@ -392,6 +396,7 @@ for (const [id, url] of [['go', '/api/search'], ['go-new', '/api/search?new=true
   $('go').disabled = $('go-new').disabled = true;
   try { await saveSettings(); await call('POST', url); if (data.new_since || data.jobs.length) { view = 'fresh'; store('view', view); } $('cv').open = $('wants').open = false; } finally { await load(); }
 })()));
+$('go-ai').addEventListener('click', () => quiet((async () => { $('go-ai').disabled = true; try { await saveSettings(); await call('POST', '/api/comb'); } finally { $('go-ai').disabled = false; await load(); } })()));
 $('stop').addEventListener('click', () => quiet(call('POST', '/api/stop')));
 async function upload(file) {
   if (!file) return;
