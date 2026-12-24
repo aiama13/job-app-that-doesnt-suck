@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Counterform",
     "version": "0.2.0",
-    "description": "Fills job applications with a click. Original plugin by njordi, adapted for Job App That Doesn't Suck.",
+    "description": "Fills job applications with a click. Original plugin by njori, adapted for Job App That Doesn't Suck.",
     "permissions": [
         "scripting",
         "storage",

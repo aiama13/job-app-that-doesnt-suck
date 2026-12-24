@@ -8,7 +8,7 @@
 
 **Form filler (Edge or Chrome)**
 
-Original plugin by njordi.
+Original plugin by njori.
 
 1. In the app, open **Browser add-on** and follow the three steps. Then fill in **Application details**.
 2. Open a job application with the app running and press **Start filling**. Click a box to fill it. You press Submit yourself.
