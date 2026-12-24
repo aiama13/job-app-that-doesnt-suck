@@ -1,3 +1,5 @@
+import base64
+import mimetypes
 import threading
 import time
 from pathlib import Path
@@ -9,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import browser, claude, db, match, pipeline, resume, sources
+from . import browser, claude, db, desktop, fill, match, pipeline, resume, sources
 
 STATIC = Path(__file__).parent.parent / "static"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -17,6 +19,10 @@ db.tidy()
 if not db.get("no_volunteers"):  # once, so jobs she chose to keep stay
     db.set_aside(lambda j: match.VOLUNTEER if match.volunteer(j["title"], j["description"] or "") else None)
     db.put("no_volunteers", True)
+if not db.get("has_sites"):  # once: turn on the job list for settings saved before it existed
+    if "sources" in (saved := db.get("settings", {})):
+        db.put("settings", {**saved, "sources": ["sites", *(x for x in saved["sources"] if x != "sites")]})
+    db.put("has_sites", True)
 _upload, _usage = threading.Lock(), threading.Lock()
 
 
@@ -24,8 +30,9 @@ _upload, _usage = threading.Lock(), threading.Lock()
 async def local_only(request: Request, call_next):
     """Other websites open in the browser must not be able to use this app."""
     origin = request.headers.get("origin")
+    addon = origin == fill.ADDON and request.url.path.startswith("/api/fill/")  # our own add-on, and only for filling forms
     if request.url.hostname not in ("127.0.0.1", "localhost") or (
-            origin and urlsplit(origin).netloc != request.headers.get("host")):
+            origin and not addon and urlsplit(origin).netloc != request.headers.get("host")):
         return JSONResponse({"detail": "Not allowed"}, 403)
     r = await call_next(request)
     r.headers["Cache-Control"] = "no-store"
@@ -68,12 +75,17 @@ class Status(BaseModel):
     notes: str | None = Field(None, max_length=5000)
 
 
+@app.get("/api/addon")
+def addon():
+    return {"here": (STATIC.parent / "extension" / "manifest.json").exists(), "on": bool(db.get("addon_seen")), "folder": str(STATIC.parent / "extension"), "file": bool(db.get("resume_file"))}
+
+
 @app.get("/api/state")
 def get_state():
     s = settings()
     res = db.get("resume")
     return {"resume": res and {"name": res["name"], "at": res.get("at")}, "profile": db.get("profile"), "settings": s,
-            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in db.list_jobs()]}
+            "source_names": sources.SOURCES, "new_since": db.get("new_since"), "addon": addon(), "collected": db.pool_size(), "resting": sources.linkedin_blocked(), "run": pipeline.state, "jobs": [{**j, "description": None, "has_text": bool(j["description"])} for j in db.list_jobs()]}
 
 
 @app.get("/api/employers")
@@ -112,7 +124,8 @@ def upload(file: UploadFile):
         raise HTTPException(409, "Wait for the current search to finish.")
     try:
         name = Path(file.filename or "resume").name[:100]
-        md = resume.to_markdown(name, file.file.read(resume.MAX_BYTES + 1))
+        raw = file.file.read(resume.MAX_BYTES + 1)
+        md = resume.to_markdown(name, raw)
         profile = resume.build_profile(md)
         s, old = settings(), db.get("profile") or {}
         if not s.titles or s.titles == old.get("titles"):  # never replace a list she edited
@@ -121,6 +134,7 @@ def upload(file: UploadFile):
             s.places = [profile["location"]]
         db.put("settings", s.model_dump())
         db.put("resume", {"name": name, "markdown": md, "at": time.time()})
+        db.put("resume_file", {"filename": name, "type": mimetypes.guess_type(name)[0] or "application/octet-stream", "base64": base64.b64encode(raw).decode()})
         db.put("profile", profile)
         db.clear_new_jobs()
     except (resume.ResumeError, claude.ClaudeError) as e:
@@ -167,8 +181,8 @@ def search(new: bool = False):
         raise HTTPException(400, "Add a location first.")
     if not set(s.sources) & set(sources.SOURCES):
         raise HTTPException(400, "Turn on at least one job site.")
-    if new and not {"indeed", "linkedin"} & set(s.sources):
-        raise HTTPException(400, "Turn on Indeed or LinkedIn first.")
+    if new and not {"sites", "indeed", "linkedin"} & set(s.sources):
+        raise HTTPException(400, "Turn on US job list, Indeed or LinkedIn first.")
     drop = {x.lower() for x in s.skipped}
     profile = {**profile, "skills": [x for x in profile["skills"] if x.lower() not in drop], "skipped": s.skipped}
     ok = pipeline.start("all", pipeline.search, {**profile, "titles": s.titles, "keywords": s.keywords}, s.places, s.radius, s.remote, s.sources, new)
@@ -218,6 +232,83 @@ def job_status(jid: str, s: Status):
     if not n:
         raise HTTPException(404, "Job not found.")
     return {"ok": True}
+
+
+@app.get("/api/details")
+def get_details():
+    return fill.details()
+
+
+@app.put("/api/details")
+def put_details(d: dict[str, str]):
+    db.put("details", {k: v.strip()[:300] for k, v in d.items() if k in fill.DETAILS})
+    return {"ok": True}
+
+
+class Option(BaseModel):
+    value: str = ""
+    text: str = ""
+
+
+class Box(BaseModel):
+    id: str = Field(max_length=40)
+    kind: str = Field(max_length=20)
+    label: str | None = None
+    name: str | None = None
+    value: str | None = None
+    options: list[Option] | None = None
+
+
+class Form(BaseModel):
+    fields: list[Box] = Field(max_length=300)
+    file_names: list[str] = Field([], max_length=20)
+
+
+class Question(BaseModel):
+    question: str | None = None
+    job: dict | None = None
+    previous: str | None = None
+    guidance: str | None = None
+
+
+@app.post("/api/fill/hello")
+def fill_hello():
+    """The add-on says it is on, and gets the resume file to attach."""
+    if not db.get("addon_seen"):
+        db.put("addon_seen", True)
+    return {"resume": db.get("resume_file")}
+
+
+@app.post("/api/desktop")
+def desktop_icon():
+    try:
+        desktop.add()
+    except OSError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/fill/answers")
+def fill_answers(f: Form):
+    if not db.get("resume"):
+        raise HTTPException(400, "Add your resume in the job app first.")
+    if not f.fields:
+        raise HTTPException(400, "No boxes to fill on this page.")
+    try:
+        return fill.answers([x.model_dump() for x in f.fields], f.file_names)
+    except claude.ClaudeError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/fill/suggest")
+def fill_suggest(q: Question):
+    try:
+        draft = fill.suggest(q.question or "", q.job, q.previous, q.guidance)
+    except claude.ClaudeError as e:
+        raise HTTPException(400, str(e))
+    if not draft:
+        raise HTTPException(400, "Only you can answer this one.")
+    return {"suggestion": draft}
 
 
 @app.get("/")

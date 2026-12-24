@@ -1,6 +1,7 @@
 """Job boards. Each source returns a list of plain job dicts."""
 import math
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -8,12 +9,13 @@ from datetime import date, timedelta
 import httpx
 from bs4 import BeautifulSoup
 
-from . import ats, claude, db, geo, match, net
+from . import ats, claude, db, geo, joblist, match, net
 
-SOURCES = {"indeed": "Indeed", "linkedin": "LinkedIn", "employers": "Local web search"}
+SOURCES = {"sites": "US job list", "indeed": "Indeed", "linkedin": "LinkedIn", "employers": "Local web search"}
 
 INDEED_MAX, MAX_AGE, FRESH = 1000, 14, 12 * 3600
-LINKEDIN_PAGES, LINKEDIN_GAP = 10, 25  # ten jobs a page; measured: faster than this gets blocked
+# Measured twice: the sixth request in a row is refused, at 5 or 25 seconds apart. So: four quick ones, then a long rest.
+LINKEDIN_PAGES, LINKEDIN_GAP, LINKEDIN_REST = 4, 5, 1800
 REMOTE = re.compile(r"\bremote\b|work from home|telecommut", re.I)
 
 
@@ -49,9 +51,17 @@ def _rows(df, site, far):
     return out
 
 
+_indeed = threading.Lock()  # two feeds use Indeed: one search at a time
+
+
 def _scrape(site, title, area, far, wanted, new=False, **kw):
     """One JobSpy search of public listings, no login. Saved, so the same thing is not pulled twice."""
     key = f"{site}:{title.lower()}:{'remote' if far else area['key']}:{wanted}"
+    with _indeed:
+        return _saved(key, site, title, area, far, wanted, new, kw)
+
+
+def _saved(key, site, title, area, far, wanted, new, kw):
     if new:
         return db.new_pull(key, lambda hours: _ask(site, title, area, far, wanted, **{**kw, **({"hours_old": hours} if hours else {})}))
     return db.saved_pull(key, FRESH, lambda: _ask(site, title, area, far, wanted, **kw))
@@ -110,19 +120,96 @@ def indeed(profile, area, remote, new=False, tell=lambda *a: None):
     return [j for j in found if (not j["posted"] or j["posted"] >= oldest) and (not j["far"] or says_remote(j))]
 
 
+def sites(profile, areas, remote, new=False, tell=lambda *a: None):
+    """US jobs from employers' hiring pages. Jobs already in the list are left out, so a repeat brings only new ones."""
+    return joblist.search(profile["titles"] + profile.get("keywords", []), areas, remote, MAX_AGE, says_remote, tell)
+
+
 class Partial(Exception):
     """LinkedIn cut the search off; .jobs holds what came before. Raised so half a pull is never saved as a full one."""
     def __init__(self, jobs):
         self.jobs = jobs
 
 
-def linkedin_rest():
-    db.put("linkedin_wait", time.time() + 1800)
+li_busy = threading.Lock()  # one LinkedIn request at a time, whoever asks
+
+
+def _pace():
+    return {"strikes": 0, "ok": 0, "used": 0, **(db.get("li_pace") or {})}
+
+
+def _since():
+    return time.time() - (db.get("li_last") or 0)
+
+
+def linkedin_rest_time():
+    """Seconds between bursts. Longer after each block."""
+    return LINKEDIN_REST * (1 + _pace()["strikes"])
+
+
+def linkedin_left():
+    """Requests left in this burst."""
+    return LINKEDIN_PAGES if _since() >= linkedin_rest_time() else max(0, LINKEDIN_PAGES - _pace()["used"])
+
+
+def linkedin_pause():
+    """Seconds until the next request is fine."""
+    return max(0, (LINKEDIN_GAP if linkedin_left() else linkedin_rest_time()) - _since())
+
+
+def linkedin_rest(ask=0):
+    """Blocked: wait 30 minutes, twice as long each time it happens again, and never less than LinkedIn asks for."""
+    p = _pace()
+    db.put("linkedin_wait", time.time() + max(min(1800 * 2 ** p["strikes"], 4 * 3600), ask))
+    db.put("li_pace", {"strikes": min(p["strikes"] + 1, 4), "ok": 0, "used": 0})
 
 
 def linkedin_blocked():
     """Minutes until LinkedIn may be asked again."""
     return max(0, math.ceil(((db.get("linkedin_wait") or 0) - time.time()) / 60))
+
+
+def _linkedin_get(path, params=None):
+    if linkedin_blocked():
+        raise Resting(f"Blocked by LinkedIn. Try again in {linkedin_blocked()} min.")
+    used = LINKEDIN_PAGES - linkedin_left() + 1
+    db.put("li_pace", {**_pace(), "used": used})
+    db.put("li_last", time.time())
+    r = net.client.get("https://www.linkedin.com/jobs-guest/jobs/api/" + path, params=params)
+    if r.status_code in (429, 403, 999):
+        ask = str(r.headers.get("retry-after") or "")
+        print(f"linkedin: {r.status_code}, retry-after {ask or None}")
+        linkedin_rest(int(ask) if ask.isdigit() else 0)
+        raise Resting(f"Blocked by LinkedIn. Try again in {linkedin_blocked()} min.")
+    p = _pace()
+    if p["strikes"]:  # forgive one block after 20 good answers
+        db.put("li_pace", {**p, "strikes": p["strikes"] - 1, "ok": 0} if p["ok"] >= 19 else {**p, "ok": p["ok"] + 1})
+    return r
+
+
+def li_key(title, area):
+    return f"{title.lower()}|{area['key'] if area else 'remote'}"
+
+
+def linkedin_page(words, area, far, hours, n):
+    """One public search page, up to ten jobs. LinkedIn itself filters by age, level and remote."""
+    r = _linkedin_get("seeMoreJobPostings/search", {
+        "keywords": words, "start": n * 10, "f_TPR": f"r{(hours or MAX_AGE * 24) * 3600}", "f_E": "1,2,3",  # intern, entry, associate
+        **({"location": "United States", "f_WT": 2} if far else {"location": area["label"], "distance": area["radius"]})})
+    if r.status_code not in (200, 400, 404):  # past the last page is not an error
+        raise httpx.HTTPError(f"HTTP {r.status_code}")
+    return linkedin_cards(r.text, far) if r.status_code == 200 else []
+
+
+def linkedin_text(url):
+    """One job's public description: (text, kind). Empty if the job is gone."""
+    r = _linkedin_get("jobPosting/" + url.rsplit("/", 1)[-1])
+    if r.status_code not in (200, 400, 404, 410):
+        raise httpx.HTTPError(f"HTTP {r.status_code}")
+    page = BeautifulSoup(r.text if r.status_code == 200 else "", "html.parser")
+    body = page.select_one(".show-more-less-html__markup")
+    facts = " ".join(x.get_text(" ", strip=True) for x in page.select(".description__job-criteria-text"))
+    return (re.sub(r"\s+", " ", body.get_text(" ")).strip()[:12000] if body else ""), ats._kind(facts)
 
 
 def linkedin_cards(page, far):
@@ -141,7 +228,6 @@ def linkedin_cards(page, far):
 
 
 def _linkedin_pages(titles, area, far, hours, pages, tell, done=0):
-    """Public search pages, ten jobs each. LinkedIn itself filters by age, level and remote."""
     out = []
     for n in range(pages):
         if geo.stop.is_set():
@@ -149,14 +235,10 @@ def _linkedin_pages(titles, area, far, hours, pages, tell, done=0):
         if done + n:
             geo.stop.wait(LINKEDIN_GAP)
         tell("Loading remote jobs, page" if far else "Loading local jobs, page", done + n, done + pages)
-        r = net.client.get("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search", params={
-            "keywords": titles, "start": n * 10, "f_TPR": f"r{(hours or MAX_AGE * 24) * 3600}", "f_E": "1,2,3",  # intern, entry, associate
-            **({"location": "United States", "f_WT": 2} if far else {"location": area["label"], "distance": area["radius"]})})
-        if r.status_code in (429, 403, 999):
-            print(f"linkedin search: {r.status_code}, retry-after {r.headers.get('retry-after')}")
-            linkedin_rest()
+        try:
+            cards = linkedin_page(titles, area, far, hours, n)
+        except Resting:
             raise Partial(out)
-        cards = linkedin_cards(r.text, far) if r.status_code == 200 else []
         out += cards
         if len(cards) < 10:
             break
@@ -164,27 +246,33 @@ def _linkedin_pages(titles, area, far, hours, pages, tell, done=0):
 
 
 def linkedin(profile, area, remote, new=False, tell=lambda *a: None):
-    """All titles go in one search: LinkedIn blocks anyone who asks often.
-    Descriptions are never opened there, so every request goes toward finding jobs."""
+    """Uses what the collector has saved. With nothing saved yet, reads a few pages now:
+    all titles go in one search, because LinkedIn blocks anyone who asks often."""
+    saved = db.pool([li_key(t, a) for t in profile["titles"] for a in [area] + ([None] if remote else [])])
+    if saved:
+        return [j for j in saved if not db.known(j)] if new else saved
     if linkedin_blocked():
         raise Resting(f"Blocked by LinkedIn. Try again in {linkedin_blocked()} min.")
     titles = " OR ".join(f'"{t}"' for t in profile["titles"])
-    found, budget, used = [], profile.get("li_pages") or LINKEDIN_PAGES, 0
-    for far in [False, True] if remote else [False]:
-        pages = budget - used
-        if pages < 1:
-            break
-        key = f"li:{titles.lower()}:{'remote' if far else area['key']}"
+    if not linkedin_left():
+        raise Resting(f"Resting. More jobs in about {math.ceil(linkedin_pause() / 60)} min.")
+    found, budget, used = [], min(profile.get("li_pages") or LINKEDIN_PAGES, linkedin_left()), 0
+    with li_busy:
+        for far in [False, True] if remote else [False]:
+            pages = budget - used
+            if pages < 1:
+                break
+            key = f"li:{titles.lower()}:{'remote' if far else area['key']}"
 
-        def fetch(hours=None):
-            return _linkedin_pages(titles, area, far, hours, pages, tell, used)
-        try:
-            got = db.new_pull(key, fetch) if new else db.saved_pull(key, FRESH, fetch)
-            used += len(got) // 10 + 1
-            found += got
-        except Partial as e:
-            found += e.jobs
-            break
+            def fetch(hours=None):
+                return _linkedin_pages(titles, area, far, hours, pages, tell, used)
+            try:
+                got = db.new_pull(key, fetch) if new else db.saved_pull(key, FRESH, fetch)
+                used += len(got) // 10 + 1
+                found += got
+            except Partial as e:
+                found += e.jobs
+                break
     return list({j["url"]: j for j in found}.values())
 
 

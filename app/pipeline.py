@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from itertools import zip_longest
 
-from . import ats, browser, claude, db, geo, match, nearby, sources
+from . import ats, browser, claude, db, geo, joblist, match, nearby, sources
 
 _lock = threading.Lock()
 _stop = geo.stop
@@ -113,7 +113,7 @@ def take_turns(jobs):
     """Best of each feed in turn, so a feed with thousands of listings can't crowd out the others."""
     lines = {}
     for j in jobs:
-        lines.setdefault("local" if j["origin"] == "nearby" or j["source"] not in ("Indeed", "LinkedIn") else j["source"], []).append(j)
+        lines.setdefault("local" if j["origin"] == "nearby" or j["source"] not in ("Indeed", "LinkedIn", joblist.NAME) else j["source"], []).append(j)
     return [j for turn in zip_longest(*lines.values()) for j in turn if j]
 
 
@@ -174,7 +174,7 @@ def finish(found, origin, profile, areas, remote, since=0):
 
 
 def search(profile, places, radius, remote, enabled, new=False):
-    """Goes through the feeds one at a time, then sorts everything found.
+    """Searches the feeds at the same time, then sorts everything found.
     new=True asks Indeed and LinkedIn only for jobs posted since the last pull."""
     began = time.time()
     names = [s for s in sources.SOURCES if s in enabled and not (new and s == "employers")]
@@ -183,21 +183,26 @@ def search(profile, places, radius, remote, enabled, new=False):
     if db.list_jobs():  # on the very first search everything is new, so nothing is flagged
         db.put("new_since", began)
     areas = [geo.locate(p, radius) for p in places]
-    found, slow, reader = [], [], None
-    for name in names:
+    slow = []
+
+    def one(name):
         if _stop.is_set():
-            return
-        if name == "linkedin":
-            reader = threading.Thread(target=_linkedin, args=(list(found), slow, profile, places, areas, radius, remote, new), daemon=True)
-            reader.start()
-            continue
+            return []
         got, problem = _one_feed(name, profile, places, areas, radius, remote, new)
-        found += got
         count = f"{len(got):,} {'new ' if new else ''}{'listing' if len(got) == 1 else 'listings'}"
         stage(name, "failed" if problem else "done", f"{count}. {problem}" if problem and got else problem or count)
-    if reader:
-        reader.join()
-        found += slow
+        return got
+
+    with ThreadPoolExecutor(4) as ex:  # one for each feed
+        runs = {n: ex.submit(one, n) for n in names if n != "linkedin"}
+
+        def last():  # needs to know what the quick feeds already described
+            others = [j for n in ("sites", "indeed") if n in runs for j in runs[n].result()]
+            if not _stop.is_set():
+                _linkedin(others, slow, profile, places, areas, radius, remote, new)
+        if "linkedin" in names:
+            ex.submit(last)
+    found = [j for r in runs.values() for j in r.result()] + slow
     if _stop.is_set():
         return
     found = [j for j in found if not too_old(j)]
@@ -212,10 +217,10 @@ def search(profile, places, radius, remote, enabled, new=False):
 
 
 def _linkedin(others, out, *args):
-    """Slow on purpose, so it runs while local employers are searched. Then reads what it can on Indeed."""
+    """Takes what the collector has, then looks for descriptions in the US job list and on Indeed."""
     profile, areas, remote, new = args[0], args[2], args[4], args[5]
     try:
-        jobs, problem = _one_feed("linkedin", {**profile, "li_pages": max(2, sources.LINKEDIN_PAGES // len(areas))}, *args[1:])
+        jobs, problem = _one_feed("linkedin", {**profile, "li_pages": max(1, sources.LINKEDIN_PAGES // len(areas))}, *args[1:])
         if not jobs:
             return stage("linkedin", "failed" if problem else "done", problem or "Nothing new")
         out += jobs  # first, so nothing below can lose them
@@ -225,13 +230,22 @@ def _linkedin(others, out, *args):
             old = db.known(j)
             if db.dedupe_key(j) not in have and not (old and old["hidden_reason"] != match.NO_TEXT):
                 todo.append(j)
-        stage("linkedin", text="Looking for descriptions on Indeed")
-        read = sources.linkedin_twins(todo)
+        stage("linkedin", text="Looking for descriptions")
+        read = _from_list(todo)
+        read += sources.linkedin_twins(todo)
         stage("linkedin", "done", f"{len(jobs)} {'new ' if new else ''}{'listing' if len(jobs) == 1 else 'listings'}, {read} with descriptions"
               + (". " + problem if problem else ""))
     except Exception:
         traceback.print_exc()
         stage("linkedin", "failed", "Something broke")
+
+
+def _from_list(jobs):
+    try:
+        return joblist.fill(jobs, lambda a, b: sources.same_job(a, b) and sources.same_place(a, b))
+    except Exception as e:  # Indeed is still tried
+        print(f"list descriptions: {e!r}"[:300])
+        return 0
 
 
 def _one_feed(name, profile, places, areas, radius, remote, new):
@@ -253,6 +267,8 @@ def _one_feed(name, profile, places, areas, radius, remote, new):
             stage(name, text=text, done=done, total=total)
 
     def boards():
+        if name == "sites":  # one read covers every place
+            return attempt(lambda: sources.sites(profile, areas, remote, new, tell))
         got = []
         for i, area in enumerate(areas):  # remote jobs are the same everywhere: ask once
             if not _stop.is_set():

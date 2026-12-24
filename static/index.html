@@ -35,10 +35,18 @@
       <section class="set"><h2>Where to search</h2><p class="hint">Click to turn on or off</p><div id="sources" role="group" aria-label="Where to search"></div></section>
     </div>
   </details>
+  <details id="addon-panel" class="panel">
+    <summary><strong>Browser add-on</strong><span id="addon-state" class="chip"></span></summary>
+    <div class="inside one"><section class="set"><h2 id="addon-title"></h2><p id="addon-hint" class="hint"></p><ol id="addon"></ol><button id="icon" title="Double-click it to open the app">Add desktop icon</button></section></div>
+  </details>
+  <details id="me" class="panel">
+    <summary><strong>Application details</strong></summary>
+    <div class="inside"><section class="set"><p class="hint" title="Email, phone, address and links are never sent to Claude.">Used by the form filler. Saved on this computer.</p><div id="my-details" class="row"></div></section></div>
+  </details>
   <div id="app" hidden>
     <section id="action">
-      <button id="go" class="primary" title="Searches everything that is turned on. About 8 minutes with all three.">Find jobs</button>
-      <button id="go-new" class="primary second" title="Asks Indeed and LinkedIn only for jobs posted since the last search. Uses very little Claude.">Check for new jobs</button>
+      <button id="go" class="primary" title="Searches everything that is turned on, all at the same time. Local web search takes the longest.">Find jobs</button>
+      <button id="go-new" class="primary second" title="Asks the US job list, Indeed and LinkedIn only for jobs posted since the last search. Uses very little Claude.">Check for new jobs</button>
       <button id="stop" class="plain" hidden>Stop</button>
     </section>
     <ol id="stages" role="status" hidden></ol>

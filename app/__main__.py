@@ -61,9 +61,11 @@ def stop():
 def serve():
     import uvicorn
 
-    from .main import app
+    from . import drip
+    from .main import app, settings
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning", timeout_graceful_shutdown=5))
     app.state.quit = lambda: setattr(server, "should_exit", True)
+    drip.start(settings)
     server.run()
     return 0
 

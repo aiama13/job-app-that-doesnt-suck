@@ -161,4 +161,12 @@ table{font-size:.95rem}td{padding:14px 10px}#heads button{padding:13px 10px 5px;
 .new{background:#e8729f;color:#fff;border-radius:99px;padding:1px 11px;font-size:.8rem;font-weight:800}
 .c-reason .keys{margin-top:7px}
 .new.early{background:#d3f5de;color:#1c5a35}
+.new.clear{background:#ffe9c2;color:#6b4300}
 .tags{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:5px}.tags:empty{display:none}
+#addon{margin:14px 0 18px;padding:0;list-style:none;counter-reset:n}
+#addon li{counter-increment:n;display:flex;align-items:center;gap:14px;margin:12px 0;font-size:1.05rem}
+#addon li::before{content:counter(n);flex:none;width:36px;height:36px;border-radius:50%;background:var(--pink);color:#5c1a37;display:grid;place-items:center;font:600 1.1rem Fredoka,Nunito,sans-serif}
+#addon li>:first-child{flex:none;width:150px;text-align:center}
+#addon button,#icon{border:0;border-radius:99px;padding:9px 18px;background:var(--btn);color:var(--on);cursor:pointer}
+.panel .inside.one{grid-template-columns:1fr}
+#addon-state{margin-left:12px}

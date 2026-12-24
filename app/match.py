@@ -169,6 +169,15 @@ def pay_in(text):
     return ""
 
 
+CLEARANCE = re.compile(r"\b(active|current|possess|hold|have|obtain|requires?|maintain)\b(?:[^.]|(?<=U)\.|(?<=U\.S)\.){0,60}(\bsecurity clearance|(?<!trade )\bsecret\b|\bts/sci)|"
+                       r"\b(secret|security|ts/sci) clearance( is)? required", re.I)
+
+
+def clearance(text):
+    """The posting asks for a government security clearance, now or later."""
+    return bool(CLEARANCE.search(text or ""))
+
+
 def apps_in(text):
     return ", ".join([a for a in APPS if re.search(rf"\b{re.escape(a)}\b", text or "")][:6])
 
@@ -225,6 +234,7 @@ def score(jobs, profile, on_batch=lambda n: None, stopped=lambda: False):
             j["portfolio"] = int(bool(re.search(r"\bportfolio|work samples", desc, re.I)))
             j["matches"] = json.dumps(real_matches([], profile["skills"], resume, desc))
             j["software"] = apps_in(desc)
+            j["clearance"] = int(clearance(desc))
             j["salary"] = j.get("salary") or pay_in(desc)
             if r["kind"] == "internship":
                 j["kind"] = "internship"

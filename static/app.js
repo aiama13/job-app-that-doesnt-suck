@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const ICONS = { indeed: 'indeed.png', linkedin: 'linkedin.png', employers: 'nearby.svg' };
+const ICONS = { sites: 'employer.svg', indeed: 'indeed.png', linkedin: 'linkedin.png', employers: 'nearby.svg' };
 const UNREAD = 'No job description';
 const VIEWS = { fresh: 'New', new: 'All jobs', applied: 'Applied', dismissed: 'Hidden', unread: 'LinkedIn: title only', filtered: 'Filtered out' };
 const STYLES = { on_site: 'On-site', hybrid: 'Hybrid', remote: 'Remote' };
@@ -77,6 +77,7 @@ function draw() {
     await saveSettings();
   }, x => used.includes(x));
   drawSources();
+  drawAddon();
   if (!ready) return;
   if (resumeShown !== data.resume.at) quiet(call('GET', '/api/resume.md').then(x => x.text()).then(t => { $('resume-text').textContent = t; resumeShown = data.resume.at; }));
   drawRun(); drawFilters(); drawRows();
@@ -96,7 +97,7 @@ function drawSources() {
   const s = data.settings;
   $('sources').replaceChildren(...Object.entries(data.source_names).map(([k, name]) => {
     const on = s.sources.includes(k), n = data.jobs.filter(j => statusOf(j) === 'new' && feedOf(j) === k).length;
-    const tip = { linkedin: 'Up to 100 jobs. About 4 minutes, because LinkedIn blocks faster reading.', indeed: 'About 2 minutes. Indeed may block it at times.',
+    const tip = { sites: "Free list from stapply.ai, taken from employers' hiring pages. US only. About a minute, or a moment if the list hasn't changed.", linkedin: `Collects in the background while the app is open. ${data.collected.toLocaleString()} saved.${data.resting ? ` Paused for ${data.resting} min.` : ''}`, indeed: 'About 2 minutes. Indeed may block it at times.',
       employers: "Visits 30 local employers' own websites, starred ones first. About 6 minutes." }[k];
     return el('button', { className: 'feed', role: 'switch', ariaChecked: String(on), title: tip, onclick: () => {
       s.sources = on ? s.sources.filter(x => x !== k) : [...s.sources, k];
@@ -108,7 +109,7 @@ const MARK = { waiting: '', now: '', done: '✓', failed: '!', stopped: '–' };
 function drawRun() {
   const r = data.run, on = data.settings.sources;
   $('go').disabled = r.running || !on.length;
-  $('go-new').disabled = r.running || !(on.includes('indeed') || on.includes('linkedin'));
+  $('go-new').disabled = r.running || !(on.includes('sites') || on.includes('indeed') || on.includes('linkedin'));
   $('stop').hidden = !r.running;
   $('stages').hidden = !r.stages.length;
   $('stages').replaceChildren(...r.stages.map(s => {
@@ -157,7 +158,7 @@ function drawCompanies() {
 }
 $('emp-find').addEventListener('input', () => { empAll = false; drawCompanies(); });
 const safe = u => /^https?:\/\//i.test(u || '') ? u : '#';
-const feedOf = j => j.origin === 'nearby' ? 'employers' : { Indeed: 'indeed', LinkedIn: 'linkedin' }[j.source] || 'employers';
+const feedOf = j => j.origin === 'nearby' ? 'employers' : { 'US job list': 'sites', Indeed: 'indeed', LinkedIn: 'linkedin' }[j.source] || 'employers';
 // Feeds turned off are hidden, except jobs she already applied to.
 const fedBy = j => j.status === 'applied' || data.settings.sources.includes(feedOf(j));
 const isNew = j => !!data.new_since && j.first_seen >= data.new_since;
@@ -308,7 +309,7 @@ function row(j, cols) {
   };
   const cells = cols.map(([k, c]) => {
     const td = (...kids) => el('td', { className: 'c-' + k, 'data-name': c.name }, ...kids);
-    if (k === 'title') return td(el('div', { className: 'tags' }, isNew(j) && ['new', 'unread'].includes(statusOf(j)) && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), !!j.early && j.status === 'new' && el('span', { className: 'new early', title: 'LinkedIn said few people had applied when this was found' }, 'Early applicant')), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
+    if (k === 'title') return td(el('div', { className: 'tags' }, isNew(j) && ['new', 'unread'].includes(statusOf(j)) && el('span', { className: 'new', title: 'Found in the last search, ' + ago(j.first_seen) }, 'New'), !!j.clearance && el('span', { className: 'new clear', title: 'Asks for a government security clearance' }, 'Clearance'), !!j.early && j.status === 'new' && el('span', { className: 'new early', title: 'LinkedIn said few people had applied when this was found' }, 'Early applicant')), el('a', { href: safe(j.url), target: '_blank', rel: 'noopener noreferrer', title: j.direct ? "Opens the employer's posting" : 'Opens the job site listing' }, j.title), ' ',
       statusOf(j) !== 'unread' && el('button', { className: 'peek', ariaExpanded: String(isOpen), onclick: toggle }, isOpen ? 'Close' : 'See match'));
     if (k === 'tfit') return td(el('span', { className: 'key ' + (j.reason === 'Close' ? 'strong' : 'partial') }, c.show(j) || 'Not sorted'));
     if (k === 'act') return td(...actions(j));
@@ -400,3 +401,41 @@ async function drawUsage(fresh) {
 }
 setInterval(() => { if (!document.hidden) drawUsage(); }, 120000);
 quiet(load()); drawUsage();
+const MINE = { first_name: 'First name', last_name: 'Last name', preferred_name: 'Preferred name', email: 'Email', phone_number: 'Phone', address: 'Street address', address_line_2: 'Apartment',
+  city: 'City', state: 'State', postal_code: 'ZIP code', country: 'Country', linkedin_url: 'LinkedIn link', portfolio_url: 'Website', github_url: 'GitHub link', current_job_title: 'Current job title',
+  authorized_to_work: 'Allowed to work in the US', requires_sponsorship: 'Needs a visa sponsor' };
+const YESNO = ['authorized_to_work', 'requires_sponsorship'];
+async function drawMine() {
+  const mine = await (await call('GET', '/api/details')).json();
+  const save = e => { mine[e.target.name] = e.target.value; quiet(call('PUT', '/api/details', mine)); };
+  $('my-details').replaceChildren(...Object.entries(MINE).map(([k, name]) => el('label', { className: 'field' }, name, YESNO.includes(k)
+    ? el('select', { name: k, onchange: save }, ...['', 'Yes', 'No'].map(v => el('option', { value: v, selected: v === (mine[k] || '') }, v)))
+    : el('input', { name: k, value: mine[k] || '', maxLength: 300, onchange: save }))));
+}
+let addonTimer = null;
+function drawAddon() {
+  const a = data.addon, ua = navigator.userAgent, page = (ua.includes('Edg/') ? 'edge' : 'chrome') + '://extensions';
+  $('addon-panel').hidden = $('me').hidden = !a.here;  // the add-on folder is optional
+  if (!a.here) return;
+  $('addon-state').textContent = a.on ? 'On ✓' : 'Not set up';
+  $('addon-title').textContent = a.on ? 'Ready to fill applications' : 'Three steps, one time';
+  $('addon-hint').textContent = !a.on ? (ua.includes('Chrome/') ? 'This turns to On ✓ when it works.' : 'Open this page in Chrome first.')
+    : a.file ? 'Open a job application and press Start filling.' : 'Add your resume again so it can be attached.';
+  $('addon').hidden = a.on;
+  if (!a.on && !addonTimer) addonTimer = setInterval(() => { if ($('addon-panel').open && !document.hidden) quiet(checkAddon()); }, 2000);
+  if ($('addon').childElementCount) return;
+  const copy = (text, name) => el('button', { title: text, onclick: e => quiet(navigator.clipboard.writeText(text).then(() => { e.target.textContent = 'Copied ✓'; })) }, name);
+  $('addon').replaceChildren(
+    el('li', {}, copy(page, 'Copy link'), 'Open a new tab, paste it at the top, press Enter'),
+    el('li', {}, el('b', {}, 'Developer mode'), 'Turn it on, top right corner'),
+    el('li', {}, copy(a.folder, 'Copy folder'), 'Click Load unpacked, paste, press Enter, then Select Folder'));
+}
+async function checkAddon() {
+  const r = await fetch('/api/addon');
+  if (!r.ok) return;
+  data.addon = await r.json();
+  if (data.addon.on) { clearInterval(addonTimer); addonTimer = null; }
+  drawAddon();
+}
+$('icon').addEventListener('click', () => quiet(call('POST', '/api/desktop').then(() => { $('icon').textContent = 'Added ✓'; })));
+quiet(drawMine());

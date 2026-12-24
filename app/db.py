@@ -13,7 +13,7 @@ DATA = Path(os.environ.get("JOBFINDER_DATA") or Path(__file__).parent.parent / "
 _lock = threading.RLock()
 _conn = None
 
-JOB_FIELDS = ["early", "title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
+JOB_FIELDS = ["early", "clearance", "title", "company", "location", "url", "source", "origin", "kind", "salary", "posted",
               "description", "remote", "direct", "fit", "reason", "concern", "hidden_reason", "min_years",
               "work_style", "portfolio", "software", "matches", "checks"]
 COMPANY_FIELDS = ["domain", "name", "website", "type", "distance", "town", "area", "rank", "status",
@@ -29,6 +29,8 @@ def conn():
             _conn.row_factory = sqlite3.Row
             _conn.executescript("""
             CREATE TABLE IF NOT EXISTS pulls(key TEXT PRIMARY KEY, rows BLOB, at REAL);
+            CREATE TABLE IF NOT EXISTS pool(ask TEXT, url TEXT, row TEXT, at REAL, PRIMARY KEY(ask, url));
+            CREATE TABLE IF NOT EXISTS pool_text(url TEXT PRIMARY KEY, text TEXT, kind TEXT, at REAL);
             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT, at REAL);
             CREATE TABLE IF NOT EXISTS jobs(
               id TEXT PRIMARY KEY, dedupe TEXT, title TEXT, company TEXT, location TEXT, url TEXT,
@@ -44,7 +46,7 @@ def conn():
             have = {r["name"] for r in _conn.execute("PRAGMA table_info(jobs)")}
             for col, kind in (("min_years", "INTEGER"), ("work_style", "TEXT"),
                               ("portfolio", "INTEGER"), ("software", "TEXT"), ("matches", "TEXT"), ("checks", "TEXT"),
-                              ("applied_on", "TEXT"), ("notes", "TEXT"), ("early", "INTEGER")):  # older saved data
+                              ("applied_on", "TEXT"), ("notes", "TEXT"), ("early", "INTEGER"), ("clearance", "INTEGER")):  # older saved data
                 if col not in have:
                     _conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {kind}")
         return _conn
@@ -76,6 +78,19 @@ def saved_pull(key, max_age, fetch):
     return got
 
 
+def pull(key):
+    with _lock:
+        row = conn().execute("SELECT rows FROM pulls WHERE key=?", (key,)).fetchone()
+    return json.loads(zlib.decompress(row["rows"])) if row else None
+
+
+def keep_pull(key, rows, family):
+    """Saves an answer, even an empty one, in place of older ones of the same family."""
+    with _lock, conn() as c:
+        c.execute("DELETE FROM pulls WHERE substr(key,1,?)=?", (len(family), family))
+        c.execute("INSERT INTO pulls VALUES(?,?,?)", (key, zlib.compress(json.dumps(rows).encode()), time.time()))
+
+
 def new_pull(key, fetch):
     """Asks only for what was posted since the last pull, and adds it to the saved listings.
     fetch(hours) gets None when there was no earlier pull."""
@@ -90,6 +105,36 @@ def new_pull(key, fetch):
     with _lock, conn() as c:
         c.execute("UPDATE pulls SET rows=?, at=? WHERE key=?", (zlib.compress(json.dumps(rows).encode()), now, key))
     return got
+
+
+def pool_add(ask, jobs):
+    """LinkedIn jobs collected in the background. Returns how many were new to this search."""
+    with _lock, conn() as c:
+        return sum(c.execute("INSERT OR IGNORE INTO pool VALUES(?,?,?,?)", (ask, j["url"], json.dumps(j), time.time())).rowcount for j in jobs)
+
+
+def pool_text(url, text, kind):
+    with _lock, conn() as c:
+        c.execute("INSERT OR REPLACE INTO pool_text VALUES(?,?,?,?)", (url, text, kind, time.time()))
+
+
+def pool_size():
+    with _lock:
+        return conn().execute("SELECT count(DISTINCT url) FROM pool").fetchone()[0]
+
+
+def pool(asks):
+    """Collected jobs for these searches, each once. read is True once its description was asked for."""
+    with _lock:
+        rows = conn().execute("SELECT p.url, p.row, t.text, t.kind, t.at FROM pool p LEFT JOIN pool_text t ON t.url=p.url "
+                              f"WHERE p.ask IN ({','.join('?' * len(asks))}) ORDER BY p.at", list(asks)).fetchall()
+    out = {}
+    for r in rows:
+        j = json.loads(r["row"])
+        if r["url"] in out and j["far"]:
+            continue  # found near home too: keep that one
+        out[r["url"]] = {**j, "description": r["text"] or "", "kind": r["kind"], "read": r["at"] is not None}
+    return list(out.values())
 
 
 def set_aside(test):
@@ -107,7 +152,9 @@ def tidy():
         return (time.time() - days * 86400,)
     with _lock:
         with conn() as c:
-            n = c.execute("DELETE FROM pulls WHERE at<?", ago(3)).rowcount
+            n = c.execute("DELETE FROM pulls WHERE at<? AND key NOT LIKE 'sites:%'", ago(3)).rowcount
+            n += c.execute("DELETE FROM pool WHERE at<?", ago(14)).rowcount
+            n += c.execute("DELETE FROM pool_text WHERE url NOT IN (SELECT url FROM pool)").rowcount
             n += c.execute("DELETE FROM jobs WHERE status='new' AND first_seen<?", ago(45)).rowcount
             n += c.execute("DELETE FROM jobs WHERE status='new' AND posted<date('now','localtime','-14 days') AND posted!=''").rowcount
             c.execute("UPDATE jobs SET hidden_reason='Older than 2 weeks' WHERE status='new' AND hidden_reason IS NULL "
@@ -206,6 +253,7 @@ def clear_new_jobs():
     with _lock, conn() as c:
         c.execute("DELETE FROM jobs WHERE status='new'")
         c.execute("DELETE FROM companies")
+        c.execute("DELETE FROM pulls WHERE key LIKE 'sites:%'")  # it left out jobs that were in the list
         c.execute("DELETE FROM kv WHERE key LIKE 'employers:%'")
 
 
