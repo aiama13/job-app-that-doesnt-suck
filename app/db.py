@@ -146,6 +146,13 @@ def set_aside(test):
     return len(hits)
 
 
+def forget_hidden(test):
+    """Forgets jobs hidden for a reason that no longer holds, so the next search looks at them again."""
+    with _lock, conn() as c:
+        rows = [dict(r) for r in c.execute("SELECT id,title,min_years,description,hidden_reason FROM jobs WHERE status='new' AND hidden_reason IS NOT NULL")]
+        c.executemany("DELETE FROM jobs WHERE id=?", [(r["id"],) for r in rows if test(r)])
+
+
 def tidy():
     """Keeps the file small. Applied jobs and their notes are never touched."""
     def ago(days):

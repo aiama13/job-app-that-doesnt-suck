@@ -67,7 +67,7 @@ def search(titles, areas, remote, days, says_remote, tell=lambda *a: None):
     """Reads the list only if it changed, or if the search did. Otherwise the saved answer is used again."""
     tell("Checking for changes", 0, 2)
     tag = version()
-    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote, "map"])
+    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote, "map", sorted(match.levels())])
     jobs = db.pull(key) if tag else None
     if jobs is None:
         jobs = _read(titles, areas, remote, days, says_remote, tell)
@@ -156,7 +156,7 @@ def _read(titles, areas, remote, days, says_remote, tell):
             WHERE country_iso='US' AND NOT coalesce(is_stale, false)
             AND coalesce(nullif(posted_at, ''), fetched_at) >= strftime(now() - INTERVAL {int(days)} DAY, '%Y-%m-%d')
             AND regexp_matches(lower(title), ?) AND ({where})""", values)
-        jobs = {}
+        jobs, wanted = {}, match.levels()
         for r in sorted(rows, key=lambda r: not r["posted_at"]):  # of two copies, keep the one with a date
             near = _near(r, areas)
             if not (r["url"] or "").startswith("http") or not (near or (remote and r["far"])):
@@ -165,7 +165,7 @@ def _read(titles, areas, remote, days, says_remote, tell):
                  "url": r["url"], "source": NAME, "direct": int(r["ats_type"] not in BOARDS), "remote": int(bool(r["far"])), "far": not near, "lat": r["lat"], "lon": r["lon"],
                  "kind": ats._kind(r["employment_type"]), "salary": _pay(r), "posted": (r["posted_at"] or "")[:10],
                  "seen": None if r["posted_at"] else r["fetched_at"][:10], "description": ""}
-            if not match.rule_out(j):
+            if not match.rule_out(j, wanted):
                 jobs.setdefault(_copy_key(j), j)
         best, per = [], Counter()
         for j in sorted(jobs.values(), key=lambda j: (-match.closeness(j["title"], titles), j["far"], bool(j["seen"]))):  # closest titles first

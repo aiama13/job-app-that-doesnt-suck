@@ -170,4 +170,4 @@ table{font-size:.95rem}td{padding:14px 10px}#heads button{padding:13px 10px 5px;
 #addon button,#icon{border:0;border-radius:99px;padding:9px 18px;background:var(--btn);color:var(--on);cursor:pointer}
 .panel .inside.one{grid-template-columns:1fr}
 #addon-state{margin-left:12px}
-#score-title{margin-top:26px!important}
+.set h2.next{margin-top:26px}#levels{display:flex;flex-wrap:wrap;gap:0 20px}

@@ -68,6 +68,7 @@ function draw() {
     ...s.sources.map(k => el('img', { className: 'board', src: 'boards/' + ICONS[k], alt: data.source_names[k], title: data.source_names[k] })));
   show('skills', ready ? data.profile.skills : []);
   $('radius').value = s.radius; $('remote').checked = s.remote;
+  for (const box of levelBoxes) box.checked = s.levels.includes(box.value);
   chips('titles', s.titles, 'Add a job title', 8, 0, async v => { s.titles = v; await saveSettings(); });
   chips('places', s.places, 'City, State', 5, 0, async v => { s.places = v; await saveSettings(); await load(); });
   chips('keywords', [...used, ...s.keywords.filter(k => !used.some(u => same(u, k)))], 'Add a keyword', 40, 0, async v => {
@@ -106,6 +107,12 @@ function drawSources() {
     }, 'data-k': k }, el('img', { src: 'boards/' + ICONS[k], alt: '' }), el('span', {}, name), n > 0 && el('small', { title: 'Jobs in your list' }, String(n)), el('i', {}));
   }));
 }
+const levelBoxes = [...$('levels').querySelectorAll('input')];
+for (const box of levelBoxes) box.addEventListener('change', () => {
+  if (!levelBoxes.some(b => b.checked)) box.checked = true;  // at least one
+  data.settings.levels = levelBoxes.filter(b => b.checked).map(b => b.value);
+  quiet(saveSettings().then(load));
+});
 function drawScoring() {
   const s = data.settings;
   $('scoring').replaceChildren(el('button', { className: 'feed', role: 'switch', ariaChecked: String(s.ai),

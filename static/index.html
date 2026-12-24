@@ -24,7 +24,11 @@
   <details id="wants" class="panel">
     <summary><strong>Looking for</strong><span id="brief" class="chips"></span></summary>
     <div class="inside">
-      <section class="set"><h2>Job titles</h2><p class="hint">Found in your resume. Add or remove any.</p><div id="titles" class="chips"></div></section>
+      <section class="set"><h2>Job titles</h2><p class="hint">Found in your resume. Add or remove any.</p><div id="titles" class="chips"></div>
+        <h2 class="next">Experience</h2><p class="hint">Tick any that fit you</p><div id="levels">
+          <label class="check"><input type="checkbox" value="entry"> Entry level (0–5 years)</label>
+          <label class="check"><input type="checkbox" value="mid"> Mid (5–10 years)</label>
+          <label class="check"><input type="checkbox" value="senior"> Senior (10+ years)</label></div></section>
       <section class="set"><h2>Locations</h2><p class="hint">Up to 5 places</p><div id="places" class="chips"></div>
         <div class="row">
           <label class="field">Distance<select id="radius"><option value="5">5 miles</option><option value="10">10 miles</option><option value="25">25 miles</option><option value="50">50 miles</option></select></label>
@@ -33,7 +37,7 @@
       </section>
       <section class="set"><h2>Keywords used to match</h2><p class="hint"><span class="chip cv">Pink</span> came from your resume. Add or remove any.</p><div id="keywords" class="chips"></div></section>
       <section class="set"><h2>Where to search</h2><p class="hint">Click to turn on or off</p><div id="sources" role="group" aria-label="Where to search"></div>
-        <h2 id="score-title">Scoring</h2><p class="hint">How jobs are matched to your resume</p><div id="scoring"></div></section>
+        <h2 class="next">Scoring</h2><p class="hint">How jobs are matched to your resume</p><div id="scoring"></div></section>
     </div>
   </details>
   <details id="addon-panel" class="panel">

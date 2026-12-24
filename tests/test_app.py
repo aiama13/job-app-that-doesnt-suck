@@ -94,11 +94,11 @@ def test_score(monkeypatch):
     def fake(prompt, *a, **k):
         return {"jobs": [
             {"n": 0, "fit": 90, "reason": "r", "min_years": 0, "kind": "full_time", **MORE},
-            {"n": 1, "fit": 80, "reason": "r", "min_years": 5, "kind": "full_time", **MORE}]}
+            {"n": 1, "fit": 80, "reason": "r", "min_years": 6, "kind": "full_time", **MORE}]}
     monkeypatch.setattr(claude, "ask", fake)
     n, err = match.score([job(), job(title="B", url="https://x.com/2")], PROFILE)
     assert (n, err) == (1, None)
-    assert {j["hidden_reason"] for j in db.list_jobs()} == {None, "Wants 5+ years"}
+    assert {j["hidden_reason"] for j in db.list_jobs()} == {None, "Wants 6+ years"}
 
 
 def test_score_reports_failure(monkeypatch):
@@ -593,7 +593,7 @@ def test_older_than_two_weeks_dropped():
 
 
 def test_free_checks_before_claude(monkeypatch):
-    assert match.rule_out(job(description="Requires 5+ years of design experience.")) == "Wants 5+ years"
+    assert match.rule_out(job(description="Requires 6+ years of design experience.")) == "Wants 6+ years"
     assert match.rule_out(job(description="Requires 1-3 years of design experience.")) is None
     assert match.pay_in("Pay is $50k - $60k") == "$50,000 - $60,000 / year" and match.pay_in("$5 - $10 gift card") == ""
     monkeypatch.setattr(claude, "ask", lambda *a, **k: pytest.fail("asked Claude for nothing"))
@@ -995,11 +995,11 @@ def test_scoring_without_ai(monkeypatch):
     pad = " We make good things for people every day." * 8
     pipeline.finish([job(title="Designer", url="https://x.com/a", description="Use Canva and Excel." + pad),
                      job(title="Designer", company="B", url="https://x.com/b", description="Draw." + pad),
-                     job(title="Designer", company="C", url="https://x.com/c", description="3+ years of design experience." + pad),
+                     job(title="Designer", company="C", url="https://x.com/c", description="6+ years of design experience." + pad),
                      job(title="Designer", company="D", url="https://x.com/d", description="A hybrid role." + pad, far=True, remote=1)], "boards", p, [AREA], True)
     got = {j["url"][-1]: j for j in db.list_jobs()}
     assert got["a"]["fit"] > got["b"]["fit"] and "2 of your skills" in got["a"]["reason"] and not got["b"]["hidden_reason"]  # no limit
-    assert (got["c"]["hidden_reason"], got["d"]["hidden_reason"]) == ("Wants 3+ years", "Not really remote")
+    assert (got["c"]["hidden_reason"], got["d"]["hidden_reason"]) == ("Wants 6+ years", "Not really remote")
     li = [job(title=t) for t in ("Designer", "Nurse")]
     assert match.sort_titles(li, p, False) is None and [j["reason"] for j in li] == ["Close", "No"]
 
@@ -1188,3 +1188,39 @@ def test_points_for_all_then_claude_reads_the_best(monkeypatch):
     assert asked[1:] == [["Third"]] and not db.by_points()
     pipeline.comb_more({**PROFILE, "ai": True}, ["x"], 10, True)
     assert len(asked) == 2 and [s["status"] for s in pipeline.state["stages"]] == ["done", "done"]
+
+
+@pytest.mark.parametrize("title, years, wanted, want", [
+    ("Engineer", None, ["entry"], None), ("Engineer", 0, ["entry"], None), ("Engineer", 5, ["entry"], None), ("Engineer", 6, ["entry"], "Wants 6+ years"),
+    ("Engineer", 5, ["mid"], None), ("Engineer", 3, ["mid"], "Too junior"), ("Engineer", 7, ["entry", "senior"], "Wants 7+ years"), ("Engineer", 12, ["senior"], None),
+    ("Senior Engineer", None, ["entry"], "Too senior"), ("Senior Engineer", None, ["mid"], None), ("Senior Engineer", 3, ["mid"], None), ("Senior Engineer", None, ["senior"], None),
+    ("Principal Engineer", None, ["mid"], "Too senior"), ("Principal Engineer", 7, ["senior"], None), ("Engineering Intern", None, ["mid"], "Too junior"),
+    ("Junior Engineer", None, ["entry"], None), ("Associate Director", None, ["mid"], None), ("Engineer", -1, ["mid"], None)])
+def test_experience_levels(title, years, wanted, want):
+    assert match.level_off(title, years, wanted) == want
+
+
+def test_years_read_from_a_posting():
+    assert match.asked_years("Over 40+ years of experience as a company. 3+ years of design experience.") == 3 and match.asked_years("Fun team") is None
+
+
+def test_ticking_a_level_changes_the_list(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app, Settings
+    assert Settings(levels=[]).levels == ["entry"] and Settings(levels=["senior", "x", "mid"]).levels == ["mid", "senior"]
+    prompts = []
+    monkeypatch.setattr(claude, "ask", lambda prompt, *a, **k: prompts.append(prompt) or {"jobs": []})
+    db.save_job(job(min_years=1))
+    db.save_job(job(company="Seven", url="https://x.com/7", min_years=7, hidden_reason="Wants 7+ years"))
+    db.save_job(job(company="Boss", url="https://x.com/8", title="Senior Designer", hidden_reason="Too senior"))
+    db.save_job(job(company="Scam", url="https://x.com/9", hidden_reason="Possible scam: x"))
+    c = TestClient(app, base_url="http://127.0.0.1:8321")
+
+    def tick(*levels):
+        assert c.put("/api/settings", json={**Settings().model_dump(), "levels": levels}).status_code == 200
+        return {j["company"]: j["off"] for j in c.get("/api/state").json()["jobs"]}
+    assert tick("entry") == {"Acme Inc": None, "Seven": "Wants 7+ years", "Boss": "Too senior", "Scam": None}
+    assert tick("mid") == {"Acme Inc": "Too junior", "Scam": None}  # the hidden ones are looked at again in the next search
+    match.score([job()], PROFILE)
+    assert "mid level, 5 to 10 years" in prompts[0] and "entry level" not in prompts[0]
+    assert tick("entry") == {"Acme Inc": None, "Scam": None}

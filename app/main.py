@@ -23,6 +23,16 @@ if not db.get("has_sites"):  # once: turn on the job list for settings saved bef
     if "sources" in (saved := db.get("settings", {})):
         db.put("settings", {**saved, "sources": ["sites", *(x for x in saved["sources"] if x != "sites")]})
     db.put("has_sites", True)
+def relevel():
+    """She ticked other levels: jobs hidden for their level get another chance."""
+    wanted = match.levels()
+    db.forget_hidden(lambda j: match.LEVEL_REASON.match(j["hidden_reason"]) and not match.level_off(
+        j["title"], j["min_years"] if j["min_years"] is not None else match.asked_years(j["description"]), wanted))
+
+
+if not db.get("has_levels"):  # once: the old rule hid everything asking for 3 years or more
+    relevel()
+    db.put("has_levels", True)
 _upload, _usage = threading.Lock(), threading.Lock()
 
 
@@ -50,8 +60,14 @@ class Settings(BaseModel):
     skipped: list[str] = Field([], max_length=40)  # resume keywords she took out
     radius: int = Field(10, ge=1, le=50)
     remote: bool = True
+    levels: list[str] = ["entry"]  # entry 0-5 years, mid 5-10, senior 10+
     ai: bool = True  # Claude scores the jobs; off means simple points
     sources: list[str] = [s for s in sources.SOURCES if s != "linkedin"]  # it blocks after a few pages, so she turns it on herself
+
+    @field_validator("levels")
+    @classmethod
+    def known_levels(cls, v):
+        return [x for x in match.LEVEL_YEARS if x in v] or ["entry"]
 
     @field_validator("sources")
     @classmethod
@@ -82,11 +98,14 @@ def addon():
 
 
 def placed(jobs, s):
-    """Marks jobs that don't fit the places, distance and remote setting as they are now. Nothing is lost: change them back and the jobs return."""
+    """Marks jobs that don't fit the places, distance, remote and experience settings as they are now. Nothing is lost: change them back and the jobs return."""
     areas = [db.get(f"area3:{p.strip().lower()}:{s.radius}") for p in s.places]
-    if not areas or None in areas:  # a place we haven't looked up yet
-        return jobs
-    return [{**j, "off": sources.off_limits(j, areas, s.remote) if j["status"] == "new" else None} for j in jobs]
+    known = areas and None not in areas  # a new place may not be looked up yet
+
+    def off(j):
+        if j["status"] == "new":
+            return (known and sources.off_limits(j, areas, s.remote)) or match.level_off(j["title"], j["min_years"], s.levels)
+    return [{**j, "off": off(j) or None} for j in jobs]
 
 
 @app.get("/api/state")
@@ -165,7 +184,10 @@ def resume_md():
 @app.put("/api/settings")
 def put_settings(s: Settings):
     s.titles, s.places, s.keywords, s.skipped = tidy(s.titles), tidy(s.places), tidy(s.keywords), tidy(s.skipped)
+    before = settings().levels
     db.put("settings", s.model_dump())
+    if s.levels != before:
+        relevel()
     for p in s.places:  # so jobs already in the list can be checked against it
         try:
             geo.locate(p, s.radius)
