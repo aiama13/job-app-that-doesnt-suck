@@ -1,10 +1,13 @@
 # Job App That Doesn't Suck
 
-1. Install [Python](https://www.python.org/downloads/) [Google Chrome](https://www.google.com/chrome/) or Edge, and [Claude Code](https://claude.com/claude-code), and sign in to Claude Code.
-2. Open a terminal in this folder. Type `.\run` to start and `.\stop` to quit. Double-clicking `run.bat` and `stop.bat` works too.
-3. Add a resume (PDF or Word). Then open **Looking for** and check the job titles and locations.
-4. Click **Find jobs**. Later, **Check for new jobs** gets only what was posted since.
-5. Sort and filter the table. **Applied** adds a job to the applied list with notes. **Hide** removes it.
+1. Install [Python](https://www.python.org/downloads/), [Google Chrome](https://www.google.com/chrome/) or Edge, and [Claude Code](https://claude.com/claude-code), and sign in to Claude Code.
+2. Get the app: click **Code**, then **Download ZIP**, and unzip it somewhere it can stay.
+3. Double-click `run.bat` to start and `stop.bat` to quit. The first start takes a few minutes.
+4. Add a resume (PDF or Word). Then open **Looking for** and check the job titles and locations.
+5. Click **Find jobs**. Later, **Check for new jobs** gets only what was posted since.
+6. Sort and filter the table. **Applied** adds a job to the applied list with notes. **Hide** removes it.
+
+**Update:** double-click `stop.bat`, copy the new files over the old folder, then start it again. Your `data` folder stays.
 
 **Form filler (Edge or Chrome)**
 
