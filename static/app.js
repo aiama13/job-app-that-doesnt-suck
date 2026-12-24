@@ -186,7 +186,7 @@ const atMost = (f, show, options) => ({ value: f, show, type: 'max', options });
 const atLeast = (f, show, options) => ({ value: f, show, type: 'min', options });
 const checks = j => { try { return JSON.parse(j.checks) || []; } catch { return []; } };
 const LEVEL = { strong: 'Strong', partial: 'Partial', missing: 'Missing' };
-const BOARDS = { Indeed: 'indeed.png', LinkedIn: 'linkedin.png', 'Nearby employer': 'nearby.svg' };
+const BOARDS = { Indeed: 'indeed.png', LinkedIn: 'linkedin.png', 'Nearby employer': 'nearby.svg', 'Employer site': 'nearby.svg' };
 const pairs = j => { try { return JSON.parse(j.matches) || []; } catch { return []; } };
 // Every column: how to read it, show it and filter it. Blank values stay in when a number filter is on.
 const COLS = {
