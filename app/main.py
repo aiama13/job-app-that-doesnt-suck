@@ -50,7 +50,7 @@ class Settings(BaseModel):
     skipped: list[str] = Field([], max_length=40)  # resume keywords she took out
     radius: int = Field(10, ge=1, le=50)
     remote: bool = True
-    sources: list[str] = list(sources.SOURCES)
+    sources: list[str] = [s for s in sources.SOURCES if s != "linkedin"]  # it blocks after a few pages, so she turns it on herself
 
     @field_validator("sources")
     @classmethod

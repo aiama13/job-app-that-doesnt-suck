@@ -445,6 +445,8 @@ def test_busy_map_keeps_other_feeds(monkeypatch):
 def test_removed_feeds_are_dropped():
     from app.main import Settings
     assert Settings(sources=["dice", "indeed"]).sources == ["indeed"]
+    assert Settings().sources == ["sites", "indeed", "employers"]
+    assert "linkedin" in Settings(sources=["indeed", "linkedin"]).sources  # a saved choice stays
 
 
 @pytest.mark.parametrize("title, desc, out", [

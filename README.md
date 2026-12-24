@@ -18,7 +18,7 @@ Original plugin by njori.
 
 - Resume, jobs and notes are saved in `data/` on this computer. Delete that folder to start over. Applied jobs stay forever; other jobs are removed after 45 days.
 - Resume text goes to Claude, without email or phone number.
-- LinkedIn jobs are collected in the background, a few pages at a time, while the app is running. Leave it running to build a bigger list.
+- LinkedIn is off to start, because it blocks often. Turn it on under **Looking for**. Its jobs are collected in the background, a few pages at a time, while the app is running. Leave it running to build a bigger list.
 - LinkedIn and Indeed are read without an account. Their rules don't allow automated reading, and they may block it at times. Turn either off with its button.
 - US job list: a free public list from Stapply (stapply.ai), CC0. Nothing about you is sent to them.
 - Local businesses: Overture Maps Foundation (overturemaps.org). Place lookup © OpenStreetMap contributors. Town list: US Census Bureau.
