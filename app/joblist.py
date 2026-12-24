@@ -67,7 +67,7 @@ def search(titles, areas, remote, days, says_remote, tell=lambda *a: None):
     """Reads the list only if it changed, or if the search did. Otherwise the saved answer is used again."""
     tell("Checking for changes", 0, 2)
     tag = version()
-    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote])
+    key = "sites:" + json.dumps([tag, sorted(t.lower() for t in titles), sorted(a["key"] for a in areas), remote, "undated"])
     jobs = db.pull(key) if tag else None
     if jobs is None:
         jobs = _read(titles, areas, remote, days, says_remote, tell)
@@ -154,24 +154,28 @@ def _read(titles, areas, remote, days, says_remote, tell):
     tell("Looking through the list", 0, 2)
     with duckdb.connect() as con:
         con.execute("SET enable_progress_bar=false; SET threads=4; SET memory_limit='1500MB'")
-        rows = _ask(con, f"""SELECT file_row_number AS n, url, title, company, location, lat, lon, {far} AS far, posted_at, ats_type,
+        rows = _ask(con, f"""SELECT file_row_number AS n, url, title, company, location, lat, lon, {far} AS far, posted_at, fetched_at, ats_type,
             employment_type, salary_min, salary_max, salary_currency, salary_period, salary_summary
             FROM read_parquet('{LIST}', file_row_number=true)
             WHERE country_iso='US' AND NOT coalesce(is_stale, false)
-            AND posted_at >= strftime(now() - INTERVAL {int(days)} DAY, '%Y-%m-%d')
+            AND coalesce(nullif(posted_at, ''), fetched_at) >= strftime(now() - INTERVAL {int(days)} DAY, '%Y-%m-%d')
             AND ({" OR ".join(sql for sql, _ in tests)}) AND ({where})""", values)
         jobs = {}
-        for r in rows:
+        for r in sorted(rows, key=lambda r: not r["posted_at"]):  # of two copies, keep the one with a date
             near = _near(r, areas)
             if not (r["url"] or "").startswith("http") or not (near or (remote and r["far"])):
                 continue
             j = {"n": r["n"], "title": (r["title"] or "").strip(), "company": (r["company"] or "").strip(), "location": (r["location"] or "").strip(),
                  "url": r["url"], "source": NAME, "direct": int(r["ats_type"] not in BOARDS), "remote": int(bool(r["far"])), "far": not near,
-                 "kind": ats._kind(r["employment_type"]), "salary": _pay(r), "posted": r["posted_at"][:10], "description": ""}
+                 "kind": ats._kind(r["employment_type"]), "salary": _pay(r), "posted": (r["posted_at"] or "")[:10],
+                 "seen": None if r["posted_at"] else r["fetched_at"][:10], "description": ""}
             if match.rule_out(j) or _seen(j):
                 continue
             jobs.setdefault(_copy_key(j), j)
-        best = match.shortlist(list(jobs.values()), {"titles": titles, "skills": []})[:MOST]
+        best = match.shortlist(list(jobs.values()), {"titles": titles, "skills": []})
+        undated = [j for j in best if j["seen"]]  # could be old, so they get a quarter of the room, or more if there is some left
+        dated = [j for j in best if not j["seen"]][:MOST - min(len(undated), MOST // 4)]
+        best = dated + undated[:MOST - len(dated)]
         if not best or geo.stop.is_set():
             return []
         tell("Reading descriptions", 1, 2)

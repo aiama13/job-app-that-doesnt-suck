@@ -791,14 +791,15 @@ def test_job_list_search(monkeypatch, tmp_path):
     rows = [base, {**base, "company": "Old", "posted": day(30)}, {**base, "company": "Abroad", "country": "CA"}, {**base, "company": "Far", "lat": 34.0, "lon": -118.0, "location": "Los Angeles, CA"},
             {**base, "company": "Wrong", "title": "Data Entry Clerk"}, {**base, "company": "Boss", "title": "Senior Data Scientist"},
             {**base, **away, "company": "Turing", "title": "Data Scientist ($200/hr)"}, {**base, **away, "company": "Turing", "location": "Austin, TX"},
-            {**base, "company": "Other Newark", "lat": 37.5, "lon": -122.0, "location": "Newark"}, {**base, **away, "company": "Fake", "text": "Work in our Los Angeles office"}, {**base, "company": "No Map", "lat": None, "lon": None}]
+            {**base, "company": "Other Newark", "lat": 37.5, "lon": -122.0, "location": "Newark"}, {**base, **away, "company": "Fake", "text": "Work in our Los Angeles office"}, {**base, "company": "No Map", "lat": None, "lon": None},
+            {**base, "company": "No Date", "posted": None}, {**base, "company": "Gone", "posted": None, "seen": day(40)}, {**base, "posted": None}]
     path = (tmp_path / "all.parquet").as_posix()
     con = duckdb.connect()
-    con.execute("CREATE TABLE t(url VARCHAR, title VARCHAR, company VARCHAR, location VARCHAR, lat DOUBLE, lon DOUBLE, country_iso VARCHAR, is_remote BOOLEAN, workplace_type VARCHAR, posted_at VARCHAR,"
+    con.execute("CREATE TABLE t(url VARCHAR, title VARCHAR, company VARCHAR, location VARCHAR, lat DOUBLE, lon DOUBLE, country_iso VARCHAR, is_remote BOOLEAN, workplace_type VARCHAR, posted_at VARCHAR, fetched_at VARCHAR,"
                 "description VARCHAR, ats_type VARCHAR, employment_type VARCHAR, salary_min DOUBLE, salary_max DOUBLE, salary_currency VARCHAR, salary_period VARCHAR, salary_summary VARCHAR, is_stale BOOLEAN)")
     for i, r in enumerate(rows):
-        con.execute("INSERT INTO t VALUES (?,?,?,?,?,?,?,?,NULL,?,?,'greenhouse','Full-time',90000,120000,'USD','YEAR',NULL,false)",
-                    [f"https://x.com/{i}", r["title"], r["company"], r["location"], r["lat"], r["lon"], r["country"], r["remote"], r["posted"], r["text"]])
+        con.execute("INSERT INTO t VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,'greenhouse','Full-time',90000,120000,'USD','YEAR',NULL,false)",
+                    [f"https://x.com/{i}", r["title"], r["company"], r["location"], r["lat"], r["lon"], r["country"], r["remote"], r["posted"], r.get("seen", day(0)), r["text"]])
     con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
     con.close()
     monkeypatch.setattr(joblist, "LIST", path)
@@ -806,7 +807,8 @@ def test_job_list_search(monkeypatch, tmp_path):
     geo.stop.clear()
     p = {**PROFILE, "titles": ["data scientist"]}
     got = {j["company"]: j for j in sources.sites(p, [AREA], True)}
-    assert sorted(got) == ["Acme", "No Map", "Turing"]
+    assert sorted(got) == ["Acme", "No Date", "No Map", "Turing"]
+    assert (got["No Date"]["posted"], got["No Date"]["seen"]) == ("", day(0)[:10]) and got["Acme"]["posted"] == day(1)[:10] and not got["Acme"]["seen"]
     assert (got["Acme"]["description"], got["Acme"]["salary"], got["Acme"]["kind"], got["Acme"]["far"]) == ("Use Python", "$90,000 - $120,000 / year", "full_time", False)
     long = "Use Python every day. " * 20
     con = duckdb.connect()
@@ -823,7 +825,7 @@ def test_job_list_search(monkeypatch, tmp_path):
     monkeypatch.setattr(joblist, "LIST", path)
     monkeypatch.setattr(joblist, "version", lambda: None)
     db.save_job(got["Acme"])
-    assert sorted(j["company"] for j in sources.sites(p, [AREA], False)) == ["No Map"]
+    assert sorted(j["company"] for j in sources.sites(p, [AREA], False)) == ["No Date", "No Map"]
 
 
 @pytest.mark.parametrize("text, want", [

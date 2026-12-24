@@ -322,6 +322,7 @@ function row(j, cols) {
       const cs = proof(j), good = cs.filter(c => c.level !== 'missing');
       return td(el('div', { className: 'says' }, ...(good.length ? good : cs).slice(0, 2).map(says)), el('div', { className: 'tally' }, tally(j)));
     }
+    if (k === 'posted' && !v && j.seen) return td(el('div', { title: 'No posting date. The job was still listed on this day.' }, 'Seen ' + dateText(j.seen)));
     if (k === 'posted' && v) return td(el('div', {}, v), el('small', {}, age(j.posted)));
     return td(v ? el('div',  k === 'location' ? { title: v } : {}, v) : el('span', { className: 'none', title: 'Not listed' }, '–'));
   });
