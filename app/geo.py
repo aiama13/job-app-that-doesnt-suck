@@ -110,6 +110,33 @@ def only_in(text):
     return ""
 
 
+@lru_cache
+def _names():
+    out = {}
+    for st, name, *_ in _towns():
+        out.setdefault(name.lower(), set()).add(st)
+    return out
+
+
+@lru_cache(maxsize=5000)
+def _longer(town, states):
+    """Other towns in these states whose name contains this one: Oakland Park for Oakland."""
+    word = re.compile(rf"(?<!\w){re.escape(town)}(?!\w)")
+    return [n for n, st in _names().items() if n != town and st & set(states) and word.search(n)]
+
+
+def elsewhere(place, area):
+    """The text clearly names a town outside the area, whatever the map position says."""
+    if in_area(place, area):
+        return False
+    st = states_in(place)
+    if st:
+        return not st & set(area["states"])
+    town = re.split(r"[,|;(]", place or "")[0].strip().lower()
+    found = _names().get(town)
+    return bool(found) and not found & set(area["states"]) and town not in {s.lower() for s in STATES.values()}
+
+
 def in_area(location, area):
     """True, False, or None when the posting gives no usable place."""
     location = (location or "").strip()
@@ -120,8 +147,13 @@ def in_area(location, area):
         if st and not st & set(area["states"]):
             continue
         for town in area["towns"]:
-            if re.search(rf"(?<!\w){re.escape(town.lower())}(?!\w)", part.lower()):
-                return True
+            low = part.lower()
+            if re.search(rf"(?<!\w){re.escape(town.lower())}(?!\w)", low):
+                for other in _longer(town.lower(), tuple(area["states"])):
+                    if other not in {t.lower() for t in area["towns"]}:
+                        low = low.replace(other, " ")
+                if re.search(rf"(?<!\w){re.escape(town.lower())}(?!\w)", low):
+                    return True
         if re.search(r"metropolitan|metro area|greater ", part, re.I) and \
                 area["label"].split(",")[0].lower() in part.lower():
             return True

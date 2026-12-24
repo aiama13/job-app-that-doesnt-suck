@@ -7,10 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from . import claude, db
 from .resume import strip_contact
 
-BATCH, CAP, PER_EMPLOYER = 16, 120, 4
+BATCH, CAP, PER_EMPLOYER = 16, 300, 4
 DEEP, DEEP_BATCH = 12, 3
 NO_TEXT, MIN_TEXT = "No job description", 200
-SENIOR = re.compile(r"\b(senior|sr|principal|director|vice president|vp|head of|chief|staff (?:engineer|scientist)|"
+SENIOR = re.compile(r"\b(senior|sr|principal|director|vice president|vp|head of|chief|staff(?=[^;]*\b(?:engineer\w*|scientist|developer|architect|designer|analyst))|technical staff|stf|"
                     r"team lead|lead(?! gen))\b", re.I)
 JUNIOR = re.compile(r"assistant to|intern\b|internship|entry|associate|junior|executive assistant", re.I)
 SCAM = [
@@ -42,7 +42,7 @@ def volunteer(title, desc):
 
 LEVEL_YEARS = {"entry": (0, 5), "mid": (5, 10), "senior": (10, 99)}
 LEVEL_NAMES = {"entry": "entry level, 0 to 5 years of experience", "mid": "mid level, 5 to 10 years", "senior": "senior, 10 or more years"}
-TOP = re.compile(r"\b(principal|director|vice president|vp|head of|chief|staff (?:engineer|scientist))\b", re.I)
+TOP = re.compile(r"\b(principal|director|vice president|vp|head of|chief|staff(?=[^;]*\b(?:engineer\w*|scientist|developer|architect|designer|analyst))|technical staff|stf)\b", re.I)
 LEVEL_REASON = re.compile(r"^(Too senior|Too junior|Wants \d+\+ years)$")
 
 
@@ -92,30 +92,58 @@ def _words(text):
 SAME = {"developer": "engineer", "programmer": "engineer", "dev": "engineer", "system": "systems"}
 ROLES = {"engineer", "scientist", "analyst", "manager", "specialist", "coordinator", "assistant", "associate", "technician", "designer", "consultant",
          "administrator", "representative", "director", "lead", "architect", "officer", "intern", "junior", "senior", "entry", "level"}
+CODING = {"developer", "programmer", "frontend", "backend", "fullstack", "sde"}  # software jobs that may not say "software"
+WEAK = ROLES | {"operation"}  # found in jobs of every field
 
 
 def _title_words(title):
-    words = re.findall(r"[a-z0-9+#]+", re.sub(r"\([^)]*\)", " ", title.lower()))
+    words = re.findall(r"[a-z0-9+#]+", re.sub(r"\b(front|back|full)[ -](end|stack)\b", r"\1\2", re.sub(r"\([^)]*\)", " ", title.lower())))
+    if CODING & set(words) and not {"business", "sales", "land", "estate"} & set(words):
+        words.append("software")
     words = [w[:-1] if len(w) > 4 and w.endswith("s") and w != "systems" and not w.endswith("ss") else w for w in words]
     return {SAME.get(w, w) for w in words if len(w) > 1 or w in "cr"} - {"and", "the", "for", "with", "of", "in", "to", "at", "ii", "iii", "iv", "remote", "us", "usa"}
+
+
+def firm(company):
+    words = re.sub(r"\b(inc|llc|corp|co|the)\b", " ", _plain(company)).split()
+    return words[0] if words else ""
+
+
+def twin_key(j):
+    return firm(j["company"]), db._norm(re.sub(r"\([^)]*\)", " ", j["title"]))
+
+
+def twins(a, b):
+    """The same opening listed twice, often under a longer company name or another city. Both must share a twin_key."""
+    if not (a.get("remote") and b.get("remote")):
+        town = [set(re.findall(r"[a-z]{4,}", re.sub(r"united states|florida|\busa\b", "", (j.get("location") or "").lower()))) for j in (a, b)]
+        if bool(a.get("remote")) != bool(b.get("remote")) or not town[0] & town[1]:
+            return False
+    x, y = (db._norm(j["company"]) for j in (a, b))
+    same_name = x.startswith(y) or y.startswith(x)
+    p, q = (_words(j.get("description") or "") for j in (a, b))
+    if len(p) < 30 or len(q) < 30:
+        return same_name
+    return len(p & q) / len(p | q) >= (.4 if same_name else .7)
 
 
 def telling(title):
     """The words that say what field a job is in. 'Engineer' alone fits too much, unless it is all there is."""
     words = _title_words(title)
-    return {x for w in (words - ROLES) or words for x in {w} | {k for k, v in SAME.items() if v == w}}
+    return {x for w in (words - WEAK) or (words - ROLES) or words for x in {w} | {k for k, v in SAME.items() if v == w} | (CODING if w == "software" else set())}
 
 
 def closeness(title, wanted):
     """0 to 1: how much a job title and the nearest wanted title have in common. Field words count double."""
     def weigh(words):
-        return sum(1 if w in ROLES else 2 for w in words)
+        return sum(1 if w in WEAK else 2 for w in words)
     a, best = _title_words(title), 0
     for t in wanted:
         b = _title_words(t)
         if a and b:  # words missing from the job title matter more than extra ones
             both = weigh(a & b)
-            best = max(best, .75 * both / weigh(b) + .25 * both / weigh(a))
+            near = .75 * both / weigh(b) + .25 * both / weigh(a)
+            best = max(best, near if a & (b - WEAK) or not b - WEAK else near / 2)  # only "engineer" in common is not much
     return best
 
 

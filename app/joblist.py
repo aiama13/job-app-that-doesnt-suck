@@ -124,7 +124,7 @@ def _near(r, areas):
                 return True
             continue
         away = geo.miles(a["lat"], a["lon"], r["lat"], r["lon"])
-        if away <= a["radius"] or (away <= a["radius"] + NEARBY and geo.in_area(place, a) is True):
+        if (away <= a["radius"] and not geo.elsewhere(place, a)) or (away <= a["radius"] + NEARBY and geo.in_area(place, a) is True):
             return True
     return False
 

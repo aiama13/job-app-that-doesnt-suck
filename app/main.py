@@ -370,4 +370,8 @@ def index():
     return FileResponse(STATIC / "index.html")
 
 
+if not db.get("clean_1"):  # once: repeats and weak title matches from before the rules got better
+    if db.get("profile") and settings().titles and settings().places:
+        pipeline.clean_up(searcher(settings()))
+    db.put("clean_1", True)
 app.mount("/", StaticFiles(directory=STATIC))

@@ -116,7 +116,7 @@ for (const box of levelBoxes) box.addEventListener('change', () => {
 function drawScoring() {
   const s = data.settings;
   $('scoring').replaceChildren(el('button', { className: 'feed', role: 'switch', ariaChecked: String(s.ai),
-    title: 'Every job gets points for title, skills and experience. On: Claude then reads the best 120. Off: points only.',
+    title: 'Every job gets points for title, skills and experience. On: Claude then reads the best ' + data.batch + '. Off: points only.',
     onclick: () => { s.ai = !s.ai; quiet(saveSettings()); draw(); $('scoring').firstChild.focus(); } }, el('span', {}, 'AI scoring'), el('i', {})));
 }
 const MARK = { waiting: '', now: '', done: '✓', failed: '!', stopped: '–' };

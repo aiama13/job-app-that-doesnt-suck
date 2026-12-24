@@ -94,9 +94,18 @@ def prepare(found, origin):
                 seen[key][f] = seen[key].get(f) or j.get(f)
             continue
         seen[key] = j
-    aside = 0
+    aside, listed = 0, {}
+    for j in db.list_jobs():
+        listed.setdefault(match.twin_key(j), []).append(j)
     for j in seen.values():
+        j["remote"] = j.get("remote") or 0
         old = db.known(j)
+        twin = None if old else next((x for x in listed.get(match.twin_key(j), []) if match.twins(x, j)), None)
+        if twin and (twin.get("status", "new") != "new" or twin.get("hidden_reason") != match.NO_TEXT):
+            for f in ("posted", "salary"):
+                twin[f] = twin.get(f) or j.get(f)
+            continue
+        old = old or twin
         if old and old["hidden_reason"] == match.NO_TEXT and old["status"] == "new" and (
                 j.get("description") or old["source"] != "LinkedIn"):
             db.delete_job(old["id"])  # couldn't read it last time: try again
@@ -104,6 +113,7 @@ def prepare(found, origin):
         if old:
             db.save_job(j)
             continue
+        listed.setdefault(match.twin_key(j), []).append(j)
         j["origin"] = j.get("origin") or origin
         why = match.rule_out(j)
         if why:
@@ -113,6 +123,23 @@ def prepare(found, origin):
         else:
             fresh.append(j)
     return fresh
+
+
+def clean_up(profile):
+    """Applies newer rules to jobs already in the list: repeats go, and points are counted again."""
+    groups = {}
+    for j in db.list_jobs():
+        groups.setdefault(match.twin_key(j), []).append(j)
+    for g in groups.values():
+        # keep the one she acted on, then the one Claude read, then the employer's own link
+        g.sort(key=lambda j: (j["status"] == "new", bool(j["hidden_reason"]), not j["checks"], j["scored"] == "points", not j["direct"]))
+        kept = []
+        for j in g:
+            if j["status"] == "new" and any(match.twins(k, j) for k in kept):
+                db.delete_job(j["id"])
+            else:
+                kept.append(j)
+    match.score(db.by_points(), profile, ai=False, again=True)
 
 
 def take_turns(jobs):

@@ -1224,3 +1224,42 @@ def test_ticking_a_level_changes_the_list(monkeypatch):
     match.score([job()], PROFILE)
     assert "mid level, 5 to 10 years" in prompts[0] and "entry level" not in prompts[0]
     assert tick("entry") == {"Acme Inc": None, "Scam": None}
+
+
+def test_titles_that_only_share_a_weak_word():
+    want = ["Software Developer", "Satellite Operations Engineer", "Systems Engineer"]
+    near = {x: match.closeness(x, want) for x in ("Web Developer", "Frontend Engineer", "Satellite Engineer", "Pharmacy Operations Manager", "Civil Engineer", "Business Developer")}
+    assert min(near["Web Developer"], near["Frontend Engineer"], near["Satellite Engineer"]) > .6 > .3 > max(near["Pharmacy Operations Manager"], near["Civil Engineer"], near["Business Developer"])
+    test = joblist.title_test(want)
+    assert [bool(re.search(test, x)) for x in ("web developer", "operations manager", "satellite analyst")] == [True, False, True]
+    assert "operation" in match.telling("Operations Manager") and "manager" not in match.telling("Operations Manager")
+
+
+@pytest.mark.parametrize("title, off", [("Staff Data Scientist", True), ("Staff Full Stack Software Engineer", True), ("Member of Technical Staff, Data", True), ("Systems Engineer Stf - E4", True),
+                                        ("Staff Accountant", False), ("Staffing Coordinator", False)])
+def test_staff_titles_are_senior(title, off):
+    assert (match.level_off(title, None, ["entry"]) == "Too senior") is off
+
+
+def test_town_inside_a_longer_town_name():
+    area = {"key": "k", "label": "Winter Garden, FL", "states": ["FL"], "towns": {"Winter Garden": 0, "Oakland": 3, "Orlando": 12}, "radius": 25, "lat": 28.56, "lon": -81.59}
+    got = {x: geo.in_area(x, area) for x in ("OAKLAND PARK, FL", "Oakland, FL", "Oakland Park, FL; Oakland, FL", "Orlando, FL")}
+    assert got == {"OAKLAND PARK, FL": False, "Oakland, FL": True, "Oakland Park, FL; Oakland, FL": True, "Orlando, FL": True}
+    spot = {"lat": 28.56, "lon": -81.59}
+    assert [joblist._near({**spot, "location": x}, [area]) for x in ("Chicago, Accenture Tower", "Chicago, IL", "Main office", "Florida")] == [False, False, True, True]
+
+
+def test_the_same_opening_is_listed_once(monkeypatch):
+    text = "We want someone kind who can plan campaigns, write clear copy, measure results, talk with partners, organise events, manage budgets, edit photos, build pages, answer questions, learn quickly, travel sometimes and report weekly."
+    a = job(title="Data Engineer (Remote)", company="Lumen Technologies", location="Remote, OR", remote=1, description=text)
+    same = [{**a, "url": f"https://x.com/{i}", "company": c, "title": "Data Engineer", "location": w} for i, (c, w) in enumerate((("Lumen", "OR"), ("Lumen Technologies", "Miami, FL")))]
+    other = [{**a, "url": "https://x.com/5", "company": "Lumen Foods", "description": "Bake bread, clean ovens, " + " ".join(f"task{chr(97 + i)}{chr(98 + i)}" for i in range(24)) + " " + "alpha beta gamma delta epsilon zeta theta iota kappa lambda sigma omega apple pear plum grape melon lemon lime peach mango cherry fig kiwi"},
+             {**a, "url": "https://x.com/6", "title": "Data Analyst"}]
+    assert [j["url"] for j in pipeline.prepare([dict(j) for j in [a, *same, *other]], "boards")] == [a["url"], "https://x.com/5", "https://x.com/6"]
+    db.save_job({**a, "fit": 60, "scored": "ai"})
+    assert pipeline.prepare([dict(same[0])], "boards") == []  # already in the list
+    db.save_job({**same[1], "fit": 70, "scored": "points"})
+    pipeline.clean_up(PROFILE)
+    assert [j["company"] for j in db.list_jobs()] == ["Lumen Technologies"] and db.list_jobs()[0]["scored"] == "ai"
+    on_site = [job(company="Lumen", location=w, description=text) for w in ("Newark, NJ", "Austin, TX")]
+    assert not match.twins(*on_site) and match.twins(on_site[0], {**on_site[0], "location": "07102, Newark, NJ, US"})
